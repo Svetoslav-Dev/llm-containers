@@ -343,7 +343,7 @@ check "non-internal model network refused" not run "$project" "MOCK_OLLAMA_NET=b
 check "ports on 127.0.0.1" run "$project" AGENT_SAFE_PORTS=8000,5173 claude-safe
 check "port 8000 local only" has 127.0.0.1:8000:8000
 check "port 5173 local only" has 127.0.0.1:5173:5173
-for bad in "80;id" 70000 0 8000, -p 0.0.0.0:80; do
+for bad in "80;id" 70000 0 "8000," -p 0.0.0.0:80; do
   check "bad port '$bad' refused" not run "$project" "AGENT_SAFE_PORTS=$bad" claude-safe
 done
 

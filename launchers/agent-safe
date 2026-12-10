@@ -54,7 +54,7 @@ select_agent() {
 # Every container starts from these flags. --pull never: only locally built
 # images run. IPv6 is switched off because the LAN filter covers IPv4 only.
 hardened_run=(docker run --rm --pull never --cap-drop ALL --security-opt no-new-privileges
-  --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g
+  --read-only --tmpfs "/tmp:rw,exec,nosuid,nodev,size=1g"
   --sysctl net.ipv6.conf.all.disable_ipv6=1 --sysctl net.ipv6.conf.default.disable_ipv6=1)
 
 # ---------------------------------------------------------------------------
