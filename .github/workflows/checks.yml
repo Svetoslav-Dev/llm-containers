@@ -1,4 +1,4 @@
-name: Lint Dockerfiles
+name: Checks
 
 on:
   push:
@@ -29,3 +29,19 @@ jobs:
             hadolint --ignore DL3007 --ignore DL3008 --ignore DL3016 --ignore DL4006 "$dockerfile" || status=1
           done
           exit "$status"
+
+  launcher:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: ShellCheck
+        run: |
+          shellcheck --version
+          shellcheck --severity=warning launchers/agent-safe scripts/ollama-safe-check scripts/test-launchers-with-mock-docker.sh \
+            docker/vm-tools/vmctl docker/ollama-safe-agent/opencode-local docker/ollama-safe-agent/hooks/pre-commit
+
+      - name: Launcher tests (mock Docker)
+        run: bash scripts/test-launchers-with-mock-docker.sh

@@ -39,7 +39,7 @@ docker build --build-arg BASE=codex-safe    -t codex-safe-vm    docker/vm-tools
 docker build --build-arg BASE=ollama-safe   -t ollama-safe-vm   docker/vm-tools
 ```
 
-Rebuild the VM image after rebuilding its base image, or it keeps the old agent version.
+Rebuild the VM image after rebuilding its base image, or it keeps the old tools. The agent itself comes from the same read-only software volume as normal sessions, so `<agent> update` covers both.
 
 ## Start a session in VM mode
 
@@ -47,7 +47,7 @@ Rebuild the VM image after rebuilding its base image, or it keeps the old agent 
 cd ~/Desktop/Projects/myos
 AGENT_SAFE_VM=1 claude-safe                                  # software emulation
 AGENT_SAFE_VM=1 AGENT_SAFE_VM_MEMORY=24g claude-safe         # more RAM for bigger guests
-AGENT_SAFE_VM=1 AGENT_SAFE_KVM=1 chatgpt-safe                # with KVM acceleration
+AGENT_SAFE_VM=1 AGENT_SAFE_KVM=1 codex-safe                  # with KVM acceleration
 ```
 
 `AGENT_SAFE_VM_MEMORY` covers the agent, build tools **and** every running guest. Leave a few GB on top of the guest's `--mem`.
@@ -56,7 +56,7 @@ AGENT_SAFE_VM=1 AGENT_SAFE_KVM=1 chatgpt-safe                # with KVM accelera
 
 ## Disk space
 
-Disk images live in a named volume called `<launcher>-vm-<project>-<hash>`, one for each launcher and project directory. It survives container restarts, and different projects never share it. qcow2 disks are sparse: `vmctl create myos 64G` reserves nothing up front and only grows as the guest writes. Space actually comes from the rootless Docker data directory, usually `~/.local/share/docker`, so check the host before creating large disks:
+Disk images live in a named volume called `<launcher>-vm-<project>-<hash>`, one for each launcher and project directory. Codex disks created when the command was still `chatgpt-safe` are named `chatgpt-safe-vm-<project>-<hash>`; `codex-safe` keeps using them. It survives container restarts, and different projects never share it. qcow2 disks are sparse: `vmctl create myos 64G` reserves nothing up front and only grows as the guest writes. Space actually comes from the rootless Docker data directory, usually `~/.local/share/docker`, so check the host before creating large disks:
 
 ```bash
 df -h ~/.local/share/docker

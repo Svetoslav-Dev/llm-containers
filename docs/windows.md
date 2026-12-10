@@ -22,12 +22,12 @@ docker version
 docker info --format '{{json .SecurityOptions}}'
 ```
 
-For a launcher requiring rootless Docker, the options must include `name=rootless`. Docker Desktop's [WSL integration](https://docs.docker.com/desktop/features/wsl/) is a different setup and does not automatically satisfy that check. Do not bypass it; a different Windows launcher requires separate security review.
+The options must include `name=rootless`, or the launchers refuse to start. Docker Desktop's [WSL integration](https://docs.docker.com/desktop/features/wsl/) is a different setup and does not automatically satisfy that check. Do not bypass it; a different Windows launcher requires separate security review.
 
 ## 3. Build and launch inside WSL
 
-Keep the repository and projects in the WSL Linux filesystem where practical. For example, `~/Desktop/Projects` in WSL is a Linux directory, not the Windows Desktop. Use the projects root configured in the actual launcher and select a project subdirectory within it.
+Keep the repository and your projects in the WSL Linux filesystem, not under `/mnt/c`: it is much faster, and the Windows drive is not mounted into the agent. `~/Desktop/Projects` in WSL is a Linux folder, not your Windows Desktop. Open it from Windows Explorer as `\\wsl$\Debian\home\<user>\Desktop\Projects`.
 
-Follow the [Linux guide](linux.md) inside WSL to review the configuration, build images using the tags the launchers expect, install scripts and start a session. Bash aliases belong in WSL's shell configuration, not the PowerShell profile. Persistent login depends on the launcher's named-volume configuration; see [authentication](authentication.md).
+Then follow the [Linux guide](linux.md#2-get-the-repository) from step 2, inside the WSL terminal: build the images, install the commands into `~/.local/bin` and start a session. Logins are kept in Docker volumes inside WSL; see [logins](authentication.md).
 
 Linux containers in WSL build and test Linux applications. They do not by themselves produce or test a native Windows executable or Windows WebView2 behavior. Avoid mounting the Windows user profile, drive root, or Docker socket to work around missing tools.

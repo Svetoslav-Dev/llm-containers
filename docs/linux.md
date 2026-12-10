@@ -1,99 +1,121 @@
 # Linux setup: Debian, Ubuntu and Linux Mint
 
-The Bash workflow is similar across these distributions. Install Docker Engine following its instructions for [Debian](https://docs.docker.com/engine/install/debian/) or [Ubuntu](https://docs.docker.com/engine/install/ubuntu/). Mint is Ubuntu-derived: check its Ubuntu base release and Docker support before selecting packages. Follow the [rootless mode guide](https://docs.docker.com/engine/security/rootless/) for your distribution and user.
+This guide takes you from a fresh system to a running `claude-safe` or `codex-safe`. For the local GPU agent, follow the [ollama-safe guide](ollama.md) instead: it includes Debian-specific steps for Docker 26+ and AMD GPUs.
 
-The repository includes Dockerfiles and launchers. Review them before building or launching, and do not put credentials or private project data in this repository.
+## 1. Install rootless Docker
 
-## Verify Docker
+Install Docker Engine for [Debian](https://docs.docker.com/engine/install/debian/) or [Ubuntu](https://docs.docker.com/engine/install/ubuntu/). Linux Mint is based on Ubuntu: use the instructions for its Ubuntu base release. Then set up [rootless mode](https://docs.docker.com/engine/security/rootless/) as your normal user.
 
-In a terminal, check that your ordinary user can reach the intended rootless engine:
+The launcher also needs `iptables`, plus `nsenter` and `flock` (both from `util-linux`, already installed on Debian, Ubuntu and Mint).
+
+**Kernel module `br_netfilter`.** The firewall between containers needs it, and rootless Docker can't load it itself. Load it once, and at every boot (one-time `sudo`):
+
+```bash
+sudo modprobe br_netfilter
+echo br_netfilter | sudo tee /etc/modules-load.d/br_netfilter.conf
+```
+
+Don't set `DOCKER_IGNORE_BR_NETFILTER_ERROR=1` to get around it: containers on the same network could then reach each other.
+
+Check that your user talks to the rootless engine:
 
 ```bash
 docker version
-docker info --format '{{json .SecurityOptions}}'
+docker info --format '{{json .SecurityOptions}}'   # must include "name=rootless"
+ls "$XDG_RUNTIME_DIR/docker.pid"                   # must exist (used by the LAN filter)
 ```
 
-Launchers requiring rootless Docker expect `name=rootless` in the security options. If Docker cannot connect, consult Docker's rootless documentation; do not bypass the launcher check.
+The launchers refuse to start without `name=rootless`. They also refuse when `docker` uses another daemon, for example `DOCKER_HOST` pointing elsewhere or the `default` context of a rootful Docker. Run `docker context use rootless`. If Docker can't connect, see Docker's rootless documentation; don't work around the check.
 
-## Review and build images
-
-Review the Dockerfiles and launchers first, including image tags, allowed project paths, mounts, working directory, authentication volumes, and security limits. From the repository root, build only images whose Dockerfiles exist:
+## 2. Get the repository
 
 ```bash
-docker build -t claude-safe docker/claude-safe-agent
-docker build -t codex-safe docker/chatgpt-safe-agent
+git clone https://github.com/Svetoslav-Dev/llm-containers.git ~/llm-containers
+cd ~/llm-containers
+```
+
+Read the Dockerfiles and `launchers/agent-safe` before you build or run them.
+
+## 3. Build the images
+
+From the repository folder, build the agents you want. The tags must be exactly these, because the launcher looks for them:
+
+```bash
+docker build -t claude-safe docker/claude-safe-agent     # Claude Code
+docker build -t codex-safe  docker/codex-safe-agent      # Codex (ChatGPT)
 docker image ls
 ```
 
-**Images built under the older names** (`claude-safe-php:2`, `chatgpt-safe-dev`, `ollama-safe-agent` and their `-vm` versions) are not used anymore. Rebuild them with the commands above, or give the existing ones the new names:
+For VM mode, also build the `-vm` images from the [VM mode guide](vm.md).
 
-```bash
-docker tag claude-safe-php:2 claude-safe
-docker tag chatgpt-safe-dev  codex-safe
-docker tag ollama-safe-agent ollama-safe
-```
+The images contain the tools (PHP, Node.js, Git ...), not the agents: the agents go into a separate software volume in step 5. Rebuild an image only when you want newer tools; see [updating](updating.md#what-needs-a-rebuild).
 
-For optional VM mode (QEMU for OS testing), also build the `-vm` layers described in the [VM mode guide](vm.md). For the local GPU agent, build `ollama-safe-server` and `ollama-safe` as described in the [ollama-safe guide](ollama.md).
+## 4. Install the commands
 
-These tags are examples; use the exact tag required by each launcher. Review base images and build steps, and keep credentials out of build contexts.
-
-## Install and launch
-
-After reviewing the actual launcher, install it from the repository root. For example:
-
-```bash
-mkdir -p "$HOME/.local/bin"
-install -m 700 launchers/agent-safe "$HOME/.local/bin/chatgpt-safe"
-```
-
-This overwrites an existing launcher with the same name, so preserve it first if needed. All launchers are the one script `launchers/agent-safe`, installed under different names; the installed name selects the image and home volume. Use exactly the names `chatgpt-safe`, `claude-safe` and `ollama-safe`. To start them from any folder, see the next section. Start the launcher from a project subdirectory permitted by its actual rules. Check its supported login and status commands before using them.
-
-## Run the commands from anywhere
-
-Install each launcher you use into `~/.local/bin`:
+All commands are one script, `launchers/agent-safe`, installed under different names. The name decides which agent starts.
 
 ```bash
 mkdir -p ~/.local/bin
 install -m 700 launchers/agent-safe ~/.local/bin/claude-safe
-install -m 700 launchers/agent-safe ~/.local/bin/chatgpt-safe
-install -m 700 launchers/agent-safe ~/.local/bin/ollama-safe
+install -m 700 launchers/agent-safe ~/.local/bin/codex-safe
 ```
 
-Add `~/.local/bin` to your `PATH` in `~/.bashrc`, once. The `grep` keeps the line from being added twice if you run this again:
+`install` overwrites an existing file with the same name. Use exactly the names `claude-safe`, `codex-safe` and `ollama-safe`; any other name refuses to start.
+
+Add `~/.local/bin` to your `PATH`, once. The `grep` stops the line from being added twice:
 
 ```bash
 grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' ~/.bashrc \
   || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
-```
-
-Reload `~/.bashrc` in the terminal you have open. New terminals load it automatically:
-
-```bash
 source ~/.bashrc
+type -a claude-safe codex-safe       # both should be found
 ```
 
-Check that all three are found:
+No aliases are needed. After every `git pull`, run the `install` lines again: the installed commands are copies.
+
+## 5. Install the agents
+
+The agent CLIs are installed into Docker volumes by the launcher, not by `docker build`. This works from any folder:
 
 ```bash
-type -a claude-safe chatgpt-safe ollama-safe
+claude-safe update
+codex-safe update
+claude-safe --version
 ```
 
-Aliases are not needed. After updating the repository (`git pull`), run the `install` commands again so the installed copies match.
+Run the same commands later to update. See [updating](updating.md).
 
-A persistent login needs a writable, consistently mounted named volume; an alias does not save login. A shared authentication volume lets containers for all projects using it read those credentials. Separate volumes offer more separation and require separate sign-ins. Sessions can expire. See [authentication](authentication.md), [troubleshooting](troubleshooting.md) and the README's [security notes](../README.md#what-this-does-not-protect-against).
+## 6. Start a session
 
-For Windows, see the [WSL2 guide](windows.md).
-
-The launchers default to `~/Desktop/Projects`; create a project subdirectory there, or set `PROJECTS_ROOT` to an existing projects directory. For example:
+Projects must be in a subfolder of `~/Desktop/Projects`. To use another folder, set `PROJECTS_ROOT`, for example in `~/.bashrc`: `export PROJECTS_ROOT="$HOME/code"`.
 
 ```bash
-mkdir -p "$HOME/Desktop/Projects/example"
-cd "$HOME/Desktop/Projects/example"
-chatgpt-safe login
-chatgpt-safe status
-chatgpt-safe
+mkdir -p ~/Desktop/Projects/example && cd ~/Desktop/Projects/example
+
+claude-safe            # follow Claude's sign-in prompts the first time
+
+codex-safe login       # one-time ChatGPT sign-in with a device code
+codex-safe status      # check the login
+codex-safe             # start Codex
 ```
 
-Install it as `claude-safe` in the same way for the PHP image (`install -m 700 launchers/agent-safe "$HOME/.local/bin/claude-safe"`). Run those commands from the selected project directory and follow Claude's sign-in prompts. Its home volume is shared across projects using that launcher. The containers run as root within rootless Docker to map workspace access to the launching host user; rootless mode is still required. They have internet access. The Claude image includes Node.js 22 LTS and disable Claude Code's auto-updater, because the container filesystem is read-only: rebuild the image to update Claude Code. Images use mutable upstream tags and package versions, so builds are not fully reproducible. Dockerfile builds and launcher runtime behavior must be verified on your system.
+Logins are kept in Docker volumes and shared by all your projects that use the same command. See [logins](authentication.md) for the trade-off.
 
-After installation, follow the [real-host validation checklist](validation.md) to test images, launchers and sign-in.
+## Next steps
+
+- [How the sandbox works](security.md): what the agent can and cannot reach.
+- [Validation checklist](validation.md): confirm the sandbox behaves as expected on your machine.
+- [Troubleshooting](troubleshooting.md): error messages and fixes.
+
+## Modern RootlessKit (detached network namespace)
+
+Current Docker releases start RootlessKit with `--detach-netns`, often with the `gvisor-tap-vsock` network driver and `--disable-host-loopback`. The containers' network namespace is then not dockerd's own, but a file in RootlessKit's state directory (usually `$XDG_RUNTIME_DIR/dockerd-rootless/netns`). That file is only visible inside RootlessKit's mount namespace.
+
+The launcher handles this. It enters dockerd's user and mount namespaces, uses the detached namespace when it exists, and refuses if that turns out to be the host's namespace. The state directory comes from RootlessKit's `--state-dir` argument, so a custom one works too. Older setups without a detached namespace still work.
+
+Check your setup with:
+
+```bash
+docker info --format '{{.ServerVersion}} {{json .SecurityOptions}}'
+systemctl --user status docker | grep -o -- '--detach-netns\|--state-dir=[^ ]*'
+```

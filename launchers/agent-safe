@@ -1,293 +1,266 @@
 #!/usr/bin/env bash
-# agent-safe: one launcher script for all three sandboxed coding agents.
+# agent-safe: one launcher for three sandboxed coding agents. Install a copy
+# as claude-safe, codex-safe or ollama-safe; the file name selects the agent.
 #
-# Install a copy of this file under the name of the agent you want; the name
-# it is started as decides which agent runs:
+#   <agent> [ARGS]              start the agent in the current project
+#   <agent> --version           show the installed agent version
+#   <agent> update [VERSION]    install or update the agent software
+#   codex-safe login | status   ChatGPT sign-in
+#   ollama-safe server ...      local model server
 #
-#   Command        Agent                   Image         Login volume
-#   claude-safe    Claude Code             claude-safe   claude-safe-php-home
-#   chatgpt-safe   OpenAI Codex CLI        codex-safe    chatgpt-safe-shared-home
-#   ollama-safe    OpenCode + local model  ollama-safe   ollama-safe-home
-#
-#   install -m 700 launchers/agent-safe ~/.local/bin/claude-safe
-#
-# How to read this file:
-#   1. run_agent      the steps of starting an agent, in order
-#   2. the steps      one function per step, in the same order
-#   3. networks       the Docker networks and the LAN filter
-#   4. model server   `ollama-safe server ...` (ollama-safe only)
-#   5. main           at the very bottom: picks between 1 and 4
-#
-# Each section is tagged with who it applies to:
-#   [ALL AGENTS]          runs for claude-safe, chatgpt-safe and ollama-safe
-#   [PER AGENT]           one line of settings per agent
-#   [ollama-safe ONLY]    the local model server and OpenCode settings
-#   [chatgpt-safe ONLY]   Codex login shortcuts
+# Host requirements: rootless Docker, br_netfilter, iptables, nsenter, flock.
 set -euo pipefail
 
-name=$(basename "$0")
+name=${0##*/}
+runtime_dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+software_dir=/opt/agent-safe
+version_pattern='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 
-# ============================================================================
-# [ALL AGENTS] Starting an agent, step by step
-# ============================================================================
-run_agent() {
-  check_project_folder          # only inside ~/Desktop/Projects/<project>
-  select_agent                  # image and login volume for this command
-  configure_vm_mode             # optional: AGENT_SAFE_VM=1
-  configure_network             # internet yes, your LAN no
-  configure_ollama_agent        # ollama-safe only: model server, Git identity
-  configure_ports               # optional: AGENT_SAFE_PORTS=8000,5173
-  hide_secrets                  # .env files, keys ... appear empty
+die() { printf 'agent-safe: %s\n' "$*" >&2; exit 1; }
 
-  # [chatgpt-safe ONLY] `chatgpt-safe login` and `chatgpt-safe status`.
-  # Codex supports a device-code login; normal sessions do not repeat it.
-  if [[ "$name" == chatgpt-safe && "${1:-}" == login ]]; then
-    shift
-    set -- login --device-auth "$@"
-  elif [[ "$name" == chatgpt-safe && "${1:-}" == status ]]; then
-    shift
-    set -- login status "$@"
-  fi
-
-  start_container "$@"
-}
-
-# ============================================================================
-# [ALL AGENTS] Step: only start inside a project folder
-# ============================================================================
-# The agent sees only the folder you start it in, and that folder must be
-# inside the projects root (default ~/Desktop/Projects; set PROJECTS_ROOT to
-# change it). Symlinks are resolved first, so they cannot point elsewhere.
-check_project_folder() {
-  projects_root=${PROJECTS_ROOT:-"$HOME/Desktop/Projects"}
-  if ! root=$(realpath -e -- "$projects_root") || ! project=$(realpath -e -- "$PWD"); then
-    echo "Projects root and current directory must exist." >&2; exit 1
-  fi
-  if [[ "$root" == / || "$project" != "$root/"* || "$project" == "$root" ]]; then
-    echo "Run from a project subdirectory inside $projects_root." >&2; exit 1
-  fi
-  local folder=${project##*/}
-  if [[ "$folder" == *[,:]* || "$folder" == *$'\n'* ]]; then
-    echo "Project folder names cannot contain a comma, colon or newline." >&2; exit 1
-  fi
-  workspace="/workspace/$folder"
-}
-
-# ============================================================================
-# [PER AGENT] Step: image, VM image, home folder and login volume
-# ============================================================================
-# The volume keeps the agent's login and settings between sessions. Volume
-# names predate the image names; they are kept so existing logins still work.
+# ---------------------------------------------------------------------------
+# Agents
+# ---------------------------------------------------------------------------
+# The home volume holds the login, settings and history (writable). The
+# software volume holds the agent CLI; sessions mount it read-only, so only
+# `update` can change it. Home volume names predate the current launcher
+# names and are kept so existing logins keep working.
 select_agent() {
   case "$name" in
-    # Claude Code (PHP 8.3, Composer, Node.js 22)
     claude-safe)
-      image=claude-safe;  vm_image=claude-safe-vm
-      home=/home/claude;  volume=claude-safe-php-home ;;
-    # OpenAI Codex CLI, signed in with ChatGPT (Node.js 22)
-    chatgpt-safe)
-      image=codex-safe;   vm_image=codex-safe-vm
-      home=/home/codex;   volume=chatgpt-safe-shared-home ;;
-    # OpenCode using the local Ollama model server (no account)
+      label="Claude Code"; package=@anthropic-ai/claude-code; command=claude
+      home=/home/claude; home_volume=claude-safe-php-home ;;
+    codex-safe)
+      label="Codex CLI"; package=@openai/codex; command=codex
+      home=/home/codex; home_volume=chatgpt-safe-shared-home ;;
     ollama-safe)
-      image=ollama-safe;  vm_image=ollama-safe-vm
-      home=/home/opencode; volume=ollama-safe-home ;;
+      label="OpenCode"; package=@opencode/cli; command=opencode
+      home=/home/opencode; home_volume=ollama-safe-home ;;
     *)
-      echo "Unknown launcher name '$name'; install as chatgpt-safe, claude-safe or ollama-safe." >&2
-      exit 1 ;;
+      die "Unknown launcher name '$name'. Install it as claude-safe, codex-safe or ollama-safe." ;;
   esac
-  # Limits for a normal session; VM mode raises them.
+  image=$name
+  # Maintenance containers get a throwaway home; Codex also needs CODEX_HOME.
+  maintenance_env=(--env HOME=/tmp/home)
+  [[ "$name" != codex-safe ]] || maintenance_env+=(--env CODEX_HOME=/tmp/home/.codex)
+  software_volume=$name-software
+  agent_bin=$software_dir/current/bin/$command
+  entry=$agent_bin
+  [[ "$name" != ollama-safe ]] || entry=/usr/local/bin/opencode-local
   memory=4g
   pids=512
 }
 
-# ============================================================================
-# [ALL AGENTS] Step: optional VM mode (AGENT_SAFE_VM=1)
-# ============================================================================
-# Uses the image with QEMU, adds a persistent disk volume for this project at
-# /vm, and raises the limits for guests. /dev/kvm needs a second opt-in
-# (AGENT_SAFE_KVM=1).
+# Every container starts from these flags. --pull never: only locally built
+# images run. IPv6 is switched off because the LAN filter covers IPv4 only.
+hardened_run=(docker run --rm --pull never --cap-drop ALL --security-opt no-new-privileges
+  --read-only --tmpfs "/tmp:rw,exec,nosuid,nodev,size=1g"
+  --sysctl net.ipv6.conf.all.disable_ipv6=1 --sysctl net.ipv6.conf.default.disable_ipv6=1)
+
+# ---------------------------------------------------------------------------
+# Agent sessions
+# ---------------------------------------------------------------------------
+start_session() {
+  check_project_folder
+  configure_vm_mode
+  setup_networks
+  net_flags=(--network agent-safe)
+  agent_env=()
+  [[ "$name" != ollama-safe ]] || configure_ollama_agent
+  configure_ports
+  hide_secrets
+  project_flags=(--mount "type=bind,source=$project,target=$workspace" "${hide_flags[@]}")
+  run_agent "$workspace" "$@"
+}
+
+# `codex-safe login` and `status` need the login volume, not a project.
+codex_account() {
+  local args=(login --device-auth)
+  [[ "$1" == login ]] || args=(login status)
+  shift
+  setup_networks
+  net_flags=(--network agent-safe)
+  agent_env=() project_flags=() vm_flags=()
+  run_agent "$home" "${args[@]}" "$@"
+}
+
+# The entry check refuses to start an agent that `update` has not installed
+# and verified yet (`current` only appears after verification).
+# shellcheck disable=SC2016  # expanded by the container's shell
+entry_check='[ -x "$1" ] || { printf "agent-safe: %s is not installed yet. Install it with: %s update\n" "$2" "$3" >&2; exit 127; }
+shift 3; exec "$@"'
+
+run_agent() {
+  local workdir=$1 tty_flags=(-i)
+  shift
+  if [[ -t 0 && -t 1 ]]; then tty_flags+=(-t); fi
+  exec "${hardened_run[@]}" "${tty_flags[@]}" \
+    --memory "$memory" --memory-swap "$memory" --pids-limit "$pids" \
+    "${net_flags[@]}" "${agent_env[@]}" "${project_flags[@]}" "${vm_flags[@]}" \
+    --mount "type=volume,source=$home_volume,target=$home" \
+    --mount "type=volume,source=$software_volume,target=$software_dir,readonly" \
+    --workdir "$workdir" --entrypoint /bin/sh "$image" \
+    -c "$entry_check" sh "$agent_bin" "$label" "$name" "$entry" "$@"
+}
+
+# Only start inside a project folder below PROJECTS_ROOT. Symlinks are
+# resolved first, so a link cannot point the sandbox somewhere else.
+check_project_folder() {
+  local projects_root=${PROJECTS_ROOT:-"$HOME/Desktop/Projects"} root
+  if ! root=$(realpath -e -- "$projects_root") || ! project=$(realpath -e -- "$PWD"); then
+    die "The projects root ($projects_root) and the current folder must exist."
+  fi
+  if [[ "$root" == / || "$project" != "$root/"* ]]; then
+    die "Run from a project folder inside $projects_root."
+  fi
+  # Docker's --mount syntax cannot carry these characters safely.
+  if [[ "$project" == *[,:\"]* || "$project" == *$'\n'* ]]; then
+    die "Project paths cannot contain a comma, colon, double quote or newline."
+  fi
+  workspace="/workspace/${project##*/}"
+}
+
+# VM mode (AGENT_SAFE_VM=1): QEMU image, a per-project disk volume at /vm and
+# higher limits. /dev/kvm needs a second opt-in (AGENT_SAFE_KVM=1).
 configure_vm_mode() {
   vm_flags=()
   if [[ "${AGENT_SAFE_VM:-0}" != 1 ]]; then
-    if [[ "${AGENT_SAFE_KVM:-0}" == 1 ]]; then
-      echo "AGENT_SAFE_KVM=1 only applies together with AGENT_SAFE_VM=1." >&2; exit 1
-    fi
+    [[ "${AGENT_SAFE_KVM:-0}" != 1 ]] || die "AGENT_SAFE_KVM=1 only works together with AGENT_SAFE_VM=1."
     return 0
   fi
-  image=$vm_image
+  image=$name-vm
   memory=${AGENT_SAFE_VM_MEMORY:-12g}
-  if [[ ! "$memory" =~ ^[1-9][0-9]*[mg]$ ]]; then
-    echo "AGENT_SAFE_VM_MEMORY must look like 8192m or 16g." >&2; exit 1
-  fi
+  [[ "$memory" =~ ^[1-9][0-9]*[mg]$ ]] || die "AGENT_SAFE_VM_MEMORY must look like 8192m or 16g."
   pids=2048
-  # One disk volume per project: <launcher>-vm-<folder name>-<path hash>.
-  local slug hash
+
+  # One disk volume per launcher and project: <launcher>-vm-<folder>-<path hash>.
+  local slug hash vm_volume
   slug=${project##*/}
   slug=${slug//[^A-Za-z0-9_.-]/-}
   slug=${slug:0:40}
   hash=$(printf '%s' "$project" | sha256sum | cut -c1-8)
-  vm_flags+=(--mount "type=volume,source=$name-vm-$slug-$hash,target=/vm")
+  vm_volume=$name-vm-$slug-$hash
+  # Disks created while Codex was launched as chatgpt-safe keep their name.
+  if [[ "$name" == codex-safe ]] && docker volume inspect "chatgpt-safe-vm-$slug-$hash" >/dev/null 2>&1; then
+    vm_volume=chatgpt-safe-vm-$slug-$hash
+  fi
+  vm_flags+=(--mount "type=volume,source=$vm_volume,target=/vm")
+
   if [[ "${AGENT_SAFE_KVM:-0}" == 1 ]]; then
-    if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-      echo "AGENT_SAFE_KVM=1 needs /dev/kvm readable and writable by $(id -un)." >&2; exit 1
-    fi
+    [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] ||
+      die "AGENT_SAFE_KVM=1 needs /dev/kvm readable and writable by $(id -un)."
     vm_flags+=(--device /dev/kvm)
   fi
 }
 
-# ============================================================================
-# [ALL AGENTS] Step: network (internet yes, your LAN no)
-# ============================================================================
-configure_network() {
-  setup_networks                # defined in the "Networks" section below
-  net_flags=(--network agent-safe)
-  agent_env=()
-}
-
-# ============================================================================
-# [ollama-safe ONLY] Step: model, model-server network and Git identity
-# ============================================================================
+# ollama-safe: a second, private network to the model server, the model
+# name, and a Git identity without mounting the host's Git configuration.
 configure_ollama_agent() {
-  [[ "$name" == ollama-safe ]] || return 0
-  if ! ollama_running; then
-    echo "The local model server is not running. Start it with: ollama-safe server start" >&2; exit 1
-  fi
+  ollama_running || die "The local model server is not running. Start it with: ollama-safe server start"
   local model=${OLLAMA_SAFE_MODEL:-qwen3.6:35b}
-  if [[ ! "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]; then
-    echo "OLLAMA_SAFE_MODEL must be an Ollama model name such as qwen3.6:35b." >&2; exit 1
-  fi
-  # OpenCode gets the same internet access as the other agents (agent-safe,
-  # LAN filtered) and also joins the private agent-ollama network to reach
-  # the model server. Nothing restricts which internet sites it can reach.
+  [[ "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]] ||
+    die "OLLAMA_SAFE_MODEL must be an Ollama model name such as qwen3.6:35b."
   require_docker_26
-  net_flags=(--network agent-safe --network agent-ollama)
-  agent_env=(--env "OPENCODE_MODEL=ollama/$model"
-             --env "OLLAMA_BASE_URL=http://$ollama_container:11434/v1")
+  net_flags+=(--network agent-ollama)
+  agent_env+=(--env "OPENCODE_MODEL=ollama/$model"
+              --env "OLLAMA_BASE_URL=http://$ollama_container:11434/v1")
 
-  # Git identity for the agent's commits (there is no ~/.gitconfig in the
-  # container): OLLAMA_SAFE_GIT_NAME / OLLAMA_SAFE_GIT_EMAIL, else your host
-  # identity, else "ollama-safe". core.hooksPath adds the commit guard that
-  # refuses commits of hidden (emptied) secret files.
   local git_name git_email
   git_name=${OLLAMA_SAFE_GIT_NAME:-$(git config --global --get user.name 2>/dev/null || true)}
   git_email=${OLLAMA_SAFE_GIT_EMAIL:-$(git config --global --get user.email 2>/dev/null || true)}
   git_name=${git_name:-ollama-safe}
   git_email=${git_email:-ollama-safe@localhost}
-  if [[ "$git_name$git_email" == *[$'\n\r']* ]]; then
-    echo "Git user name and email must be single lines." >&2; exit 1
-  fi
+  [[ "$git_name$git_email" != *[$'\n\r']* ]] || die "Git user name and email must be single lines."
+  # core.hooksPath points at the commit guard in the read-only image.
   agent_env+=(--env GIT_CONFIG_COUNT=3
               --env GIT_CONFIG_KEY_0=user.name      --env "GIT_CONFIG_VALUE_0=$git_name"
               --env GIT_CONFIG_KEY_1=user.email     --env "GIT_CONFIG_VALUE_1=$git_email"
               --env GIT_CONFIG_KEY_2=core.hooksPath --env GIT_CONFIG_VALUE_2=/etc/agent-safe/hooks)
 }
 
-# ============================================================================
-# [ALL AGENTS] Step: optional dev-server ports (AGENT_SAFE_PORTS=8000,5173)
-# ============================================================================
-# Lets your browser reach dev servers the agent runs, on 127.0.0.1 only.
+# AGENT_SAFE_PORTS=8000,5173 publishes dev-server ports on 127.0.0.1 only.
 configure_ports() {
   [[ -n "${AGENT_SAFE_PORTS:-}" ]] || return 0
-  if [[ ! "$AGENT_SAFE_PORTS" =~ ^[1-9][0-9]{0,4}(,[1-9][0-9]{0,4})*$ ]]; then
-    echo "AGENT_SAFE_PORTS must be comma-separated port numbers, e.g. 8000,5173." >&2; exit 1
-  fi
+  [[ "$AGENT_SAFE_PORTS" =~ ^[1-9][0-9]{0,4}(,[1-9][0-9]{0,4})*$ ]] ||
+    die "AGENT_SAFE_PORTS must be comma-separated port numbers, e.g. 8000,5173."
   local ports port
   IFS=, read -r -a ports <<<"$AGENT_SAFE_PORTS"
   for port in "${ports[@]}"; do
-    if (( port > 65535 )); then
-      echo "AGENT_SAFE_PORTS: $port is not a valid port." >&2; exit 1
-    fi
+    (( port <= 65535 )) || die "AGENT_SAFE_PORTS: $port is not a valid port."
     net_flags+=(--publish "127.0.0.1:$port:$port")
   done
 }
 
-# ============================================================================
-# [ALL AGENTS] Step: hide secrets in the project
-# ============================================================================
-# Files matching these names are covered by an empty read-only file inside
-# the container, so the agent sees them as empty. Your real files are not
-# touched.
-secret_files=(
+# ---------------------------------------------------------------------------
+# Secret files
+# ---------------------------------------------------------------------------
+# Matching files are covered by an empty read-only file, folders by an empty
+# read-only tmpfs; the originals on disk are untouched. Matching is by name
+# (case-insensitive), so secrets under other names are not covered.
+secret_patterns=(
   .env '.env.*'                                # environment files
   '*.pem' '*.key' '*.p12' '*.pfx'              # private keys and certificates
-  '*.jks' '*.keystore'                         # Java keystores
-  '*.kdbx'                                     # KeePass databases
+  '*.jks' '*.keystore' '*.kdbx'                # keystores, password databases
   id_rsa id_dsa id_ecdsa id_ed25519            # SSH private keys
   credentials.json auth.json .netrc .pgpass    # credential files
   '*.tfstate' '*.tfvars'                       # Terraform state and variables
 )
-# Templates that contain no real secrets stay visible.
-secret_file_exceptions=(.env.example .env.sample .env.dist .env.template)
-# Folders that are not searched (dependencies and Git internals).
-secret_search_skip=(node_modules vendor .git target)
-#
-# You can also:
-#   - hide more files or folders: list them, relative to the project, in
-#     .agent-safe-hide (one per line, # for comments). The project can only
-#     add hides this way, never remove them.
-#   - show a hidden file for one launch: AGENT_SAFE_SHOW=".env:config/dev.key"
-#     (set by you on the command line, not by the project).
+secret_exceptions=(.env.example .env.sample .env.dist .env.template)
+unscanned_dirs=(node_modules vendor .git target)
+
+# .agent-safe-hide in the project adds paths (one per line, # comments).
+# AGENT_SAFE_SHOW=".env:config/dev.key" shows listed paths for one session.
 hide_secrets() {
-  hide_flags=()
-  hidden=()
-  declare -gA show=()
+  hide_flags=() hidden=()
+  declare -gA shown=() is_hidden=()
+  local rel path found=() show_list=()
   if [[ -n "${AGENT_SAFE_SHOW:-}" ]]; then
-    local show_list rel
     IFS=: read -r -a show_list <<<"$AGENT_SAFE_SHOW"
-    for rel in "${show_list[@]}"; do [[ -n "$rel" ]] && show["$rel"]=1; done
+    for rel in "${show_list[@]}"; do [[ -z "$rel" ]] || shown["$rel"]=1; done
   fi
 
-  local path
-  while IFS= read -r -d '' path; do
-    hide_path "$path"
-  done < <(find_secret_files)
+  mapfile -d '' found < <(find_secret_files)
+  wait "$!" || die "Could not search $project for secret files; refusing to start."
+  for path in "${found[@]}"; do hide_path "$path"; done
 
   if [[ -f "$project/.agent-safe-hide" ]]; then
-    local line target resolved
-    while IFS= read -r line || [[ -n "$line" ]]; do
-      line=$(trim "${line%%#*}")          # drop comments and surrounding spaces
-      [[ -z "$line" ]] && continue
-      # Hide only real paths inside the project; skip missing ones and symlinks.
-      target="$project/${line%/}"
-      [[ -e "$target" && ! -L "$target" ]] || continue
-      resolved=$(realpath -e -- "$target") || continue
-      [[ "$resolved" == "$project/"* ]] || continue
-      is_hidden "$resolved" || hide_path "$resolved"
+    while IFS= read -r rel || [[ -n "$rel" ]]; do
+      rel=$(trim "${rel%%#*}")
+      [[ -z "$rel" ]] || hide_path "$project/${rel%/}"
     done <"$project/.agent-safe-hide"
   fi
 
   if (( ${#hidden[@]} )); then
     echo "agent-safe: hiding ${#hidden[@]} sensitive path(s) from the agent: ${hidden[*]}" >&2
-    # [ollama-safe ONLY] tell the commit guard which files are hidden.
+    # The OpenCode commit guard refuses commits that include these paths.
     if [[ "$name" == ollama-safe ]]; then
-      local hidden_list
-      hidden_list=$(IFS=:; printf '%s' "${hidden[*]}")
-      agent_env+=(--env "AGENT_SAFE_HIDDEN=$hidden_list")
+      agent_env+=(--env "AGENT_SAFE_HIDDEN=$(IFS=:; printf '%s' "${hidden[*]}")")
     fi
   fi
 }
 
-# Prints the project's secret files, NUL-separated.
+# Prints matching files and symlinks in the project, NUL-separated.
 find_secret_files() {
   local skip=() match=() keep=() n
-  for n in "${secret_search_skip[@]}"; do skip+=(-o -name "$n"); done
-  for n in "${secret_files[@]}"; do match+=(-o -name "$n"); done
-  for n in "${secret_file_exceptions[@]}"; do keep+=(! -name "$n"); done
-  # The "${array[@]:1}" parts drop the leading -o.
+  for n in "${unscanned_dirs[@]}"; do skip+=(-o -name "$n"); done
+  for n in "${secret_patterns[@]}"; do match+=(-o -iname "$n"); done
+  for n in "${secret_exceptions[@]}"; do keep+=(! -iname "$n"); done
+  # "${array[@]:1}" drops the leading -o.
   find "$project" \( "${skip[@]:1}" \) -prune -o \
-    -type f \( "${match[@]:1}" \) "${keep[@]}" -print0
+    \( -type f -o -type l \) \( "${match[@]:1}" \) "${keep[@]}" -print0
 }
 
-# Adds the mount that hides one file (empty file) or folder (empty tmpfs).
+# Hides one project path. A symlink is resolved and its target hidden when
+# the target is inside the project; targets outside are not mounted anyway.
+# Other hard links to a hidden file are hidden as well.
 hide_path() {
-  local path=$1 rel
+  local path rel links=() link
+  path=$(realpath -e -- "$1" 2>/dev/null) || return 0
+  [[ "$path" == "$project/"* ]] || return 0
   rel=${path#"$project"/}
-  [[ -n "${show["$rel"]:-}" ]] && return 0      # shown via AGENT_SAFE_SHOW
-  if [[ "$rel" == *[,:]* || "$rel" == *$'\n'* ]]; then
-    echo "Cannot hide '$rel' (comma, colon or newline in name)." \
-         "Rename it or list it in AGENT_SAFE_SHOW." >&2
-    exit 1
+  [[ -z "${shown["$rel"]:-}" && -z "${is_hidden["$rel"]:-}" ]] || return 0
+  if [[ "$rel" == *[,:\"]* || "$rel" == *$'\n'* ]]; then
+    die "Cannot hide '$rel' (comma, colon, double quote or newline in its name). Rename it or list it in AGENT_SAFE_SHOW."
   fi
   if [[ -d "$path" ]]; then
     hide_flags+=(--tmpfs "$workspace/$rel:ro,size=4k")
@@ -295,240 +268,346 @@ hide_path() {
     hide_flags+=(--mount "type=bind,source=/dev/null,target=$workspace/$rel,readonly")
   fi
   hidden+=("$rel")
+  is_hidden["$rel"]=1
+
+  if [[ -f "$path" ]] && (( $(stat -c %h -- "$path") > 1 )); then
+    mapfile -d '' links < <(find "$project" -samefile "$path" -print0)
+    wait "$!" || die "Could not search $project for hard links to $rel; refusing to start."
+    for link in "${links[@]}"; do hide_path "$link"; done
+  fi
 }
 
-# Succeeds if the absolute path $1 is already hidden.
-is_hidden() {
-  local h
-  for h in "${hidden[@]}"; do
-    [[ "$project/$h" == "$1" ]] && return 0
-  done
-  return 1
-}
-
-# Prints $1 without leading and trailing whitespace.
 trim() {
   local s=$1
-  s=${s#"${s%%[![:space:]]*}"}     # remove leading whitespace
-  s=${s%"${s##*[![:space:]]}"}     # remove trailing whitespace
+  s=${s#"${s%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
   printf '%s' "$s"
 }
 
-# ============================================================================
-# [ALL AGENTS] Step: start the container
-# ============================================================================
-start_container() {
-  # Allocate a terminal only when one is attached, so piped/scripted use works.
-  local tty_flags=(-i)
-  if [[ -t 0 && -t 1 ]]; then tty_flags+=(-t); fi
-  # Read-only image, no Linux capabilities, no privilege escalation, memory
-  # and process limits. /tmp allows exec: Docker's tmpfs default is noexec,
-  # which breaks build tools that unpack and run helpers there.
-  exec docker run --rm "${tty_flags[@]}" --cap-drop ALL --security-opt no-new-privileges \
-    --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g \
-    --memory "$memory" --memory-swap "$memory" --pids-limit "$pids" \
-    "${net_flags[@]}" \
-    "${agent_env[@]}" \
-    --mount "type=bind,source=$project,target=$workspace" \
-    --mount "type=volume,source=$volume,target=$home" \
-    "${hide_flags[@]}" \
-    "${vm_flags[@]}" \
-    --workdir "$workspace" "$image" "$@"
+# ---------------------------------------------------------------------------
+# Agent software: --version and update
+# ---------------------------------------------------------------------------
+# Layout of the software volume:
+#   versions/<version>/   one npm prefix per verified version
+#   current -> versions/<version>      switched atomically after verification
+#   previous -> versions/<version>     kept for a quick switch back
+# Old versions are only deleted while no container uses the volume, so a
+# running session never loses its files.
+
+# Runs inside a maintenance container with the software volume as its
+# working directory. Arguments: package, command, requested version, prune.
+# shellcheck disable=SC2016  # expanded by the container's shell
+update_script='set -euo pipefail
+package=$1 command=$2 requested=$3 prune=$4
+version_pattern="^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$"
+export npm_config_registry=https://registry.npmjs.org/ npm_config_audit=false \
+       npm_config_fund=false npm_config_update_notifier=false
+mkdir -p "$HOME" ${CODEX_HOME:+"$CODEX_HOME"} versions
+rm -rf versions/.staging-*                     # left over from an interrupted update
+installed=$(readlink current 2>/dev/null || true)
+installed=${installed#versions/}
+
+if [[ -n $requested ]]; then
+  target=$requested
+else
+  target=$(npm view "$package@latest" version) ||
+    { echo "Could not get the latest version of $package from the npm registry." >&2; exit 1; }
+fi
+[[ $target =~ $version_pattern ]] || { echo "Unexpected version from the registry: $target" >&2; exit 1; }
+
+# A version counts as installed only if its executable reports that version.
+verify() {
+  local out
+  out=$("$1/bin/$command" --version 2>/dev/null) && grep -Fqw -- "$target" <<<"$out"
 }
 
-# ============================================================================
-# [ALL AGENTS] Networks and LAN filter (also used by the ollama model server)
-# ============================================================================
-# agent-safe:   internet access, no traffic between containers, LAN rejected.
-# agent-ollama: private (no internet); links ollama-safe agents to the model
-#               server, which has no other network.
-# The firewall rules are (re)applied inside rootless Docker's own network
-# namespace on every launch (no host root needed). Any failure stops the
-# launch.
+if [[ $installed == "$target" ]] && verify "versions/$target"; then
+  echo "$package $target is already installed."
+  exit 0
+fi
+if [[ -d versions/$target ]] && verify "versions/$target"; then
+  echo "Using the already downloaded $package $target."
+else
+  staging=$(mktemp -d versions/.staging-XXXXXX)
+  trap "rm -rf \"$staging\"" EXIT
+  echo "Installing $package $target ..."
+  # Install without lifecycle scripts, then run only the install script of the
+  # agent package itself (it links the native binary); dependencies run none.
+  npm install --global --prefix "$staging" --ignore-scripts --no-save "$package@$target" >&2
+  npm rebuild --global --prefix "$staging" --foreground-scripts "$package" >&2
+  verify "$staging" || { echo "The new $command does not run or reports another version; nothing was changed." >&2; exit 1; }
+  rm -rf "versions/$target"
+  mv "$staging" "versions/$target"
+  trap - EXIT
+fi
+
+ln -sfn "versions/$target" .current.new && mv -T .current.new current
+if [[ -n $installed && $installed != "$target" && -d versions/$installed ]]; then
+  ln -sfn "versions/$installed" .previous.new && mv -T .previous.new previous
+fi
+if [[ $prune == 1 ]]; then
+  keep_previous=$(readlink previous 2>/dev/null || true)
+  for dir in versions/*/; do
+    dir=${dir%/}
+    [[ $dir == "versions/$target" || $dir == "$keep_previous" ]] || rm -rf "$dir"
+  done
+fi
+echo "$package: ${installed:-not installed} -> $target"'
+
+# shellcheck disable=SC2016  # expanded by the container's shell
+version_script='mkdir -p "$HOME" ${CODEX_HOME:+"$CODEX_HOME"}
+[ -x "current/bin/$1" ] || { printf "%s is not installed yet. Install it with: %s update\n" "$2" "$3" >&2; exit 1; }
+"current/bin/$1" --version
+previous=$(readlink previous 2>/dev/null) && echo "previous: ${previous#versions/}"
+exit 0'
+
+show_version() {
+  (( $# == 0 )) || die "Usage: $name --version"
+  "${hardened_run[@]}" --network none --memory 1g --memory-swap 1g --pids-limit 256 \
+    --mount "type=volume,source=$software_volume,target=$software_dir,readonly" \
+    "${maintenance_env[@]}" --workdir "$software_dir" --entrypoint /bin/sh "$image" \
+    -c "$version_script" sh "$command" "$label" "$name"
+}
+
+# The maintenance container mounts only the software volume (writable), uses
+# the LAN-filtered network and never sees projects or logins. The update
+# script is passed as data; the version is validated on both sides.
+update_software() {
+  (( $# <= 1 )) || die "Usage: $name update [VERSION]"
+  local requested=${1:-} prune=1 lock
+  [[ -z "$requested" || "$requested" =~ $version_pattern ]] ||
+    die "VERSION must be a release number such as 1.2.3."
+
+  exec {lock}>"$runtime_dir/agent-safe-$name-update.lock"
+  flock -n "$lock" || die "Another update of $label is already running."
+  setup_networks
+  # Running sessions may still use older versions: keep them all for now.
+  [[ -z "$(docker ps -q --filter "volume=$software_volume")" ]] || prune=0
+
+  "${hardened_run[@]}" --network agent-safe --memory 2g --memory-swap 2g --pids-limit 512 \
+    --mount "type=volume,source=$software_volume,target=$software_dir" \
+    "${maintenance_env[@]}" --env npm_config_cache=/tmp/npm-cache \
+    --workdir "$software_dir" --entrypoint /bin/bash "$image" \
+    -c "$update_script" update "$package" "$command" "$requested" "$prune" ||
+    die "Updating $label failed. The previously installed version is still active."
+}
+
+# ---------------------------------------------------------------------------
+# Networks and the LAN filter
+# ---------------------------------------------------------------------------
+# agent-safe:   internet, but no LAN, host or container-to-container traffic.
+# agent-ollama: private network between ollama-safe agents and the model server.
 setup_networks() {
+  local agent_subnet ollama_subnet
   agent_subnet=$(ensure_network agent-safe 0) || exit 1
   ollama_subnet=$(ensure_network agent-ollama 1) || exit 1
-  apply_lan_filter "$agent_subnet" "$ollama_subnet" || exit 1
+  find_rootless_daemon
+  # Serialise firewall refreshes from launchers started at the same time.
+  (
+    flock 9
+    apply_lan_filter "$agent_subnet" "$ollama_subnet"
+  ) 9>"$runtime_dir/agent-safe-firewall.lock" ||
+    die "Could not apply the LAN filter in rootless Docker's network namespace; refusing to start."
 }
 
-# Creates the Docker network $1 if needed and prints its IPv4 subnet.
-# $2 = 1 makes it private (no internet).
+# Creates network $1 if needed and prints its IPv4 subnet. $2 = 1: internal.
+# Existing networks are checked too, never reused with weaker settings.
 ensure_network() {
-  local net=$1 internal=$2 ipv6 subnets subnet extra
+  local net=$1 internal=$2 config driver is_internal ipv6 icc subnet extra
   local opts=(--driver bridge)
   if [[ $internal == 1 ]]; then
     opts+=(--internal)
   else
-    opts+=(-o com.docker.network.bridge.enable_icc=false)   # containers can't talk to each other
+    opts+=(-o com.docker.network.bridge.enable_icc=false)
   fi
-  if ! docker network inspect "$net" >/dev/null 2>&1; then
-    docker network create "${opts[@]}" "$net" >/dev/null || return 1
+  if ! docker network inspect "$net" >/dev/null 2>&1 &&
+     ! docker network create "${opts[@]}" "$net" >/dev/null; then
+    echo "agent-safe: creating the Docker network '$net' failed. If the error mentions br_netfilter," \
+         "load the module on the host with: sudo modprobe br_netfilter" >&2
+    return 1
   fi
-  # The filter only understands one IPv4 subnet, so refuse anything else.
-  read -r ipv6 subnets < <(docker network inspect \
-    -f '{{.EnableIPv6}} {{range .IPAM.Config}}{{.Subnet}} {{end}}' "$net")
-  if [[ "$ipv6" != false ]]; then
-    echo "Docker network '$net' has IPv6 enabled, which the LAN filter does not cover." >&2; return 1
-  fi
-  subnet=${subnets%% *}
-  extra=${subnets#"$subnet"}
-  if [[ ! "$subnet" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ || -n "${extra// /}" ]]; then
-    echo "Docker network '$net' must have exactly one IPv4 subnet (found '$subnets')." >&2; return 1
+
+  config=$(docker network inspect -f '{{.Driver}} {{.Internal}} {{.EnableIPv6}} {{if eq (index .Options "com.docker.network.bridge.enable_icc") "false"}}false{{else}}other{{end}} {{range .IPAM.Config}}{{.Subnet}} {{end}}' "$net") || return 1
+  read -r driver is_internal ipv6 icc subnet extra <<<"$config"
+  if [[ "$driver" != bridge || "$ipv6" != false ||
+        ( $internal == 1 && "$is_internal" != true ) ||
+        ( $internal == 0 && ( "$is_internal" != false || "$icc" != false ) ) ||
+        ! "$subnet" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ || -n "$extra" ]]; then
+    echo "agent-safe: unsafe or unsupported Docker network '$net': $config" >&2
+    echo "Remove it while no agent runs (docker network rm $net); the launcher recreates it." >&2
+    return 1
   fi
   printf '%s\n' "$subnet"
 }
 
-# Installs the firewall rules inside rootless Docker's network namespace.
-apply_lan_filter() {  # agent_subnet ollama_subnet
-  local pid_file dockerd_pid
-  pid_file=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/docker.pid
-  if ! dockerd_pid=$(cat -- "$pid_file" 2>/dev/null) || [[ ! "$dockerd_pid" =~ ^[0-9]+$ ]]; then
-    echo "Cannot read the rootless dockerd PID from $pid_file; LAN filter not applied." >&2; return 1
-  fi
-  # The script between <<'FIREWALL' and FIREWALL runs inside that namespace.
-  if ! nsenter -U --preserve-credentials -n -m -t "$dockerd_pid" bash -s -- "$@" <<'FIREWALL'
+# The firewall must go into the namespace of the daemon `docker` talks to.
+# Refuse when the Docker endpoint is not this user's rootless socket, or the
+# PID file does not name a dockerd of this user.
+find_rootless_daemon() {
+  local endpoint expected=unix://$runtime_dir/docker.sock pid arg previous_arg=
+  endpoint=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}
+  [[ "$endpoint" == "$expected" ]] ||
+    die "Docker uses '$endpoint', not the rootless socket $expected. Run: docker context use rootless"
+
+  daemon_pid=$(cat -- "$runtime_dir/docker.pid" 2>/dev/null) || die "Cannot read $runtime_dir/docker.pid; is rootless Docker running?"
+  [[ "$daemon_pid" =~ ^[1-9][0-9]*$ && -O "/proc/$daemon_pid" &&
+     "$(cat "/proc/$daemon_pid/comm" 2>/dev/null)" == dockerd ]] ||
+    die "$runtime_dir/docker.pid does not name a running rootless dockerd of $(id -un)."
+
+  # RootlessKit keeps the detached network namespace in its state directory,
+  # which dockerd-rootless.sh passes as --state-dir. RootlessKit is dockerd's
+  # parent or grandparent (its re-executed child sits in between).
+  state_dir=
+  pid=$daemon_pid
+  for _ in 1 2; do
+    pid=$(awk '/^PPid:/ { print $2 }' "/proc/$pid/status" 2>/dev/null) || break
+    while IFS= read -r -d '' arg; do
+      [[ "$previous_arg" != --state-dir ]] || state_dir=$arg
+      [[ "$arg" != --state-dir=* ]] || state_dir=${arg#--state-dir=}
+      previous_arg=$arg
+    done 2>/dev/null <"/proc/$pid/cmdline" || true
+    [[ -z "$state_dir" ]] || break
+  done
+  state_dir=${state_dir:-$runtime_dir/dockerd-rootless}
+  [[ "$state_dir" == /* && "$state_dir" != *$'\n'* ]] || die "Unsupported RootlessKit state directory '$state_dir'."
+}
+
+# Runs a command in the network namespace of rootless Docker's containers.
+# The detached namespace (RootlessKit --detach-netns) is only visible inside
+# RootlessKit's mount namespace, so enter dockerd's user and mount namespaces
+# first. Without a detached namespace, dockerd's own one is used (older
+# RootlessKit). The host's network namespace is never accepted.
+enter_docker_network() {
+  local host_net
+  host_net=$(stat -Lc '%d:%i' /proc/self/ns/net) || return 1
+  nsenter -U --preserve-credentials -m -t "$daemon_pid" -- bash -c '
+    set -euo pipefail
+    pid=$1 netns=$2 host_net=$3
+    shift 3
+    [[ -e "$netns" ]] || netns=/proc/$pid/ns/net
+    [[ "$(stat -f -c %T -- "$netns")" == nsfs ]]
+    if [[ "$(stat -Lc %d:%i -- "$netns")" == "$host_net" ]]; then
+      echo "agent-safe: Docker network namespace is the host namespace; refusing to change its firewall." >&2
+      exit 1
+    fi
+    exec nsenter --net="$netns" -- "$@"
+  ' bash "$daemon_pid" "$state_dir/netns" "$host_net" "$@"
+}
+
+apply_lan_filter() {
+  enter_docker_network bash -s -- "$@" <<'FIREWALL'
 set -euo pipefail
 agent_subnet=$1
 ollama_subnet=$2
+
+# Same-bridge traffic (icc=false) only reaches iptables with br_netfilter.
+nf=/proc/sys/net/bridge/bridge-nf-call-iptables
+if [[ ! -e $nf ]]; then
+  echo "agent-safe: br_netfilter is not loaded. Load it on the host with: sudo modprobe br_netfilter" >&2
+  exit 1
+fi
+[[ $(<"$nf") == 1 ]] || echo 1 >"$nf"
+
 ipt() { iptables -w "$@"; }
-# chain NAME: create the rule list NAME, or empty it if it exists.
-chain() { ipt -N "$1" 2>/dev/null || true; ipt -F "$1"; }
-# jump HOOK SUBNET CHAIN: send traffic from SUBNET through CHAIN (added once).
 jump() { ipt -C "$1" -s "$2" -j "$3" 2>/dev/null || ipt -I "$1" 1 -s "$2" -j "$3"; }
 
-# AGENT-SAFE: traffic leaving the internet network (agent-safe).
-chain AGENT-SAFE
-#   allow replies to connections that are already open
-ipt -A AGENT-SAFE -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-#   allow traffic within the network itself
-ipt -A AGENT-SAFE -d "$agent_subnet" -j RETURN
-#   reject your LAN and every other non-internet range: private (10/8,
-#   172.16/12, 192.168/16), CGNAT and Tailscale (100.64/10), loopback,
-#   link-local and cloud metadata (169.254/16), benchmark, reserved, multicast
-for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
-           172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4; do
-  ipt -A AGENT-SAFE -d "$net" -j REJECT --reject-with icmp-admin-prohibited
-done
-#   anything else (the internet) is allowed
+# Replace only our chains, in one iptables-restore transaction: Docker's rules
+# stay, and an active filter is never empty in between.
+{
+  printf '%s\n' '*filter' ':AGENT-SAFE - [0:0]' ':AGENT-SAFE-LOCAL - [0:0]' ':AGENT-SAFE-IN - [0:0]'
+  for chain in AGENT-SAFE AGENT-SAFE-LOCAL AGENT-SAFE-IN; do
+    printf '%s\n' "-A $chain -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
+  done
+  printf '%s\n' "-A AGENT-SAFE -d $agent_subnet -j RETURN"
+  # Docker's embedded DNS forwards from the container's namespace to the
+  # daemon's resolver, which RootlessKit puts on a private address (10.0.2.3).
+  while read -r key server _; do
+    [[ $key == nameserver && $server =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || continue
+    printf '%s\n' "-A AGENT-SAFE -d $server/32 -p udp --dport 53 -j RETURN" \
+                  "-A AGENT-SAFE -d $server/32 -p tcp --dport 53 -j RETURN"
+  done </etc/resolv.conf
+  # Private, loopback, link-local, CGNAT, multicast and other non-public ranges.
+  for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
+             172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4; do
+    printf '%s\n' "-A AGENT-SAFE -d $net -j REJECT --reject-with icmp-admin-prohibited"
+  done
+  printf '%s\n' "-A AGENT-SAFE-LOCAL -d $ollama_subnet -j RETURN" \
+    '-A AGENT-SAFE-LOCAL -j REJECT --reject-with icmp-admin-prohibited' \
+    '-A AGENT-SAFE-IN -j REJECT --reject-with icmp-admin-prohibited' COMMIT
+} | iptables-restore -w --noflush
 
-# AGENT-SAFE-LOCAL: traffic leaving the private model network (agent-ollama).
-chain AGENT-SAFE-LOCAL
-#   allow replies to connections that are already open
-ipt -A AGENT-SAFE-LOCAL -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-#   allow traffic between members (agents and the model server)
-ipt -A AGENT-SAFE-LOCAL -d "$ollama_subnet" -j RETURN
-#   reject everything else
-ipt -A AGENT-SAFE-LOCAL -j REJECT --reject-with icmp-admin-prohibited
-
-# AGENT-SAFE-IN: containers may not open connections into Docker's own
-# namespace (its gateway, or ports other containers published). DNS still
-# works: it is answered by Docker's resolver inside each container.
-chain AGENT-SAFE-IN
-ipt -A AGENT-SAFE-IN -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-ipt -A AGENT-SAFE-IN -j REJECT --reject-with icmp-admin-prohibited
-
-# Attach the rule lists: DOCKER-USER sees traffic going out, INPUT sees
-# traffic aimed at the namespace itself.
 jump DOCKER-USER "$agent_subnet" AGENT-SAFE
 jump DOCKER-USER "$ollama_subnet" AGENT-SAFE-LOCAL
 jump INPUT "$agent_subnet" AGENT-SAFE-IN
 jump INPUT "$ollama_subnet" AGENT-SAFE-IN
 FIREWALL
-  then
-    echo "Could not apply the LAN filter in rootless Docker's network namespace; refusing to start." >&2
-    return 1
-  fi
 }
 
-# ============================================================================
-# [ollama-safe ONLY] Model server: `ollama-safe server start|stop|status|pull ...`
-# ============================================================================
-# Ollama runs in its own container with the GPU. It never runs project code,
-# publishes no ports, is reachable only by ollama-safe agents, and is offline
-# except during `server pull`. The other agents never use this section.
+# ---------------------------------------------------------------------------
+# Model server: ollama-safe server start|stop|status|list|ps|pull|run
+# ---------------------------------------------------------------------------
+# No project mount and no published ports; offline except during `pull`.
 ollama_container=ollama-server
 ollama_image=ollama-safe-server
 ollama_volume=ollama-safe-models
 
-container_running() {
-  [[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" == true ]]
-}
-ollama_running() { container_running "$ollama_container"; }
-
-server_usage() {
-  echo "Usage: ollama-safe server start | stop | status | list | ps | pull MODEL | run MODEL" >&2
+ollama_running() {
+  [[ "$(docker inspect -f '{{.State.Running}}' "$ollama_container" 2>/dev/null)" == true ]]
 }
 
-# Docker 26+ no longer forwards outside DNS lookups for containers that are
-# only on private networks, which closes DNS as a way for the offline model
-# server to reach out. Refuse older engines.
+# Docker 26+ stops forwarding outside DNS lookups for internal networks.
 require_docker_26() {
   local version
   version=$(docker version -f '{{.Server.Version}}' 2>/dev/null) || version=""
   if [[ ! "$version" =~ ^([0-9]+)\. ]] || (( BASH_REMATCH[1] < 26 )); then
-    echo "ollama-safe needs Docker Engine 26 or newer (found '${version:-unknown}')." >&2; exit 1
+    die "ollama-safe needs Docker Engine 26 or newer (found '${version:-unknown}')."
   fi
 }
 
 server_main() {
-  local cmd=${1:-}
+  local usage="Usage: ollama-safe server start | stop | status | list | ps | pull MODEL | run MODEL"
+  local cmd=${1:-} model=${2:-} expected_args=1
+  [[ "$cmd" != pull && "$cmd" != run ]] || expected_args=2
+  if (( $# != expected_args )) || [[ $expected_args == 2 && ! "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]; then
+    echo "$usage" >&2; exit 2
+  fi
   case "$cmd" in
     start)
-      [[ $# == 1 ]] || { server_usage; exit 2; }
-      if ollama_running; then
-        echo "$ollama_container is already running."
-        exit 0
-      fi
-      server_start
-      ;;
+      if ollama_running; then echo "$ollama_container is already running."; exit 0; fi
+      server_start ;;
     stop)
-      [[ $# == 1 ]] || { server_usage; exit 2; }
-      exec docker stop "$ollama_container"
-      ;;
+      exec docker stop "$ollama_container" ;;
     status)
-      [[ $# == 1 ]] || { server_usage; exit 2; }
-      if ! ollama_running; then echo "$ollama_container is not running."; exit 1; fi
+      ollama_running || { echo "$ollama_container is not running."; exit 1; }
       echo "$ollama_container is running. GPU detection from its log:"
-      docker logs "$ollama_container" 2>&1 \
-        | grep -E 'inference compute|no compatible GPUs|amdgpu' | tail -n 5 || true
-      docker exec "$ollama_container" ollama ps
-      ;;
+      docker logs "$ollama_container" 2>&1 | grep -E 'inference compute|no compatible GPUs|amdgpu' | tail -n 5 || true
+      docker exec "$ollama_container" ollama ps ;;
     list|ps)
-      [[ $# == 1 ]] || { server_usage; exit 2; }
-      exec docker exec "$ollama_container" ollama "$cmd"
-      ;;
+      exec docker exec "$ollama_container" ollama "$cmd" ;;
     run)
-      [[ $# == 2 && "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]] || { server_usage; exit 2; }
-      local tty=(-i); [[ -t 0 && -t 1 ]] && tty+=(-t)
-      exec docker exec "${tty[@]}" "$ollama_container" ollama run "$2"
-      ;;
+      local tty=(-i)
+      if [[ -t 0 && -t 1 ]]; then tty+=(-t); fi
+      exec docker exec "${tty[@]}" "$ollama_container" ollama run "$model" ;;
     pull)
-      [[ $# == 2 && "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]] || { server_usage; exit 2; }
-      ollama_running || { echo "$ollama_container is not running." >&2; exit 1; }
+      ollama_running || die "$ollama_container is not running. Start it with: ollama-safe server start"
       require_docker_26
       setup_networks
-      # Online only for this download (through the LAN filter), then
-      # disconnected again, even if the download fails.
-      docker network connect agent-safe "$ollama_container"
+      # Online only for this download; disconnect even when it fails.
       trap 'docker network disconnect --force agent-safe "$ollama_container" >/dev/null 2>&1 || true' EXIT
+      docker network connect agent-safe "$ollama_container"
       echo "$ollama_container is online for this download only." >&2
-      docker exec "$ollama_container" ollama pull "$2"
-      ;;
-    *) server_usage; exit 2 ;;
+      docker exec "$ollama_container" ollama pull "$model" ;;
+    *)
+      echo "$usage" >&2; exit 2 ;;
   esac
 }
 
 server_start() {
   local memory=${OLLAMA_SAFE_SERVER_MEMORY:-24g} context=${OLLAMA_SAFE_CONTEXT:-32768}
   local gpu=CPU gpu_flags=()
-  if [[ ! "$memory" =~ ^[1-9][0-9]*[mg]$ ]]; then
-    echo "OLLAMA_SAFE_SERVER_MEMORY must look like 24g." >&2; exit 1
-  fi
-  if [[ ! "$context" =~ ^[1-9][0-9]{2,6}$ ]]; then
-    echo "OLLAMA_SAFE_CONTEXT must be a token count, e.g. 32768." >&2; exit 1
-  fi
-  # The AMD GPU is used automatically when its devices exist. Only the server
-  # gets them; agent containers never do.
+  [[ "$memory" =~ ^[1-9][0-9]*[mg]$ ]] || die "OLLAMA_SAFE_SERVER_MEMORY must look like 24g."
+  [[ "$context" =~ ^[1-9][0-9]{2,6}$ ]] || die "OLLAMA_SAFE_CONTEXT must be a token count, e.g. 32768."
+  # Only the model server gets the GPU.
   if [[ -c /dev/kfd && -d /dev/dri ]]; then
     gpu="AMD (ROCm)"
     gpu_flags=(--device /dev/kfd --device /dev/dri)
@@ -537,36 +616,33 @@ server_start() {
   fi
   require_docker_26
   setup_networks
-  # Offline: private network only. `server pull` connects it to the internet
-  # temporarily.
-  docker run --detach --rm --name "$ollama_container" --cap-drop ALL \
-    --security-opt no-new-privileges --read-only \
-    --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g \
+  "${hardened_run[@]}" --detach --name "$ollama_container" \
     --memory "$memory" --memory-swap "$memory" --pids-limit 512 \
     --network agent-ollama \
     --env OLLAMA_HOST=0.0.0.0:11434 --env OLLAMA_CONTEXT_LENGTH="$context" \
-    --env OLLAMA_KEEP_ALIVE=30m \
-    --env OLLAMA_FLASH_ATTENTION=1 --env OLLAMA_KV_CACHE_TYPE=q8_0 \
+    --env OLLAMA_KEEP_ALIVE=30m --env OLLAMA_FLASH_ATTENTION=1 --env OLLAMA_KV_CACHE_TYPE=q8_0 \
     "${gpu_flags[@]}" \
-    --mount "type=volume,source=$ollama_volume,target=/root/.ollama" "$ollama_image"
+    --mount "type=volume,source=$ollama_volume,target=/root/.ollama" "$ollama_image" >/dev/null
   echo "$ollama_container started (running on: $gpu). Check with: ollama-safe server status"
 }
 
-# ============================================================================
+# ---------------------------------------------------------------------------
 # Main
-# ============================================================================
+# ---------------------------------------------------------------------------
 main() {
-  # [ALL AGENTS] Refuse to run against a root (non-rootless) Docker daemon.
-  if ! docker info --format '{{json .SecurityOptions}}' | grep -q '"name=rootless"'; then
-    echo "A rootless Docker engine is required." >&2; exit 1
-  fi
-  # [ollama-safe ONLY] `ollama-safe server ...` manages the model server.
-  if [[ "$name" == ollama-safe && "${1:-}" == server ]]; then
-    shift
-    server_main "$@"
-    exit
-  fi
-  run_agent "$@"
+  select_agent
+  docker info --format '{{json .SecurityOptions}}' 2>/dev/null | grep -q '"name=rootless"' ||
+    die "A rootless Docker engine is required (docker info shows no name=rootless)."
+
+  case "${1:-}" in
+    --version) shift; show_version "$@" ;;
+    update) shift; update_software "$@" ;;
+    server)
+      if [[ "$name" == ollama-safe ]]; then shift; server_main "$@"; else start_session "$@"; fi ;;
+    login|status)
+      if [[ "$name" == codex-safe ]]; then codex_account "$@"; else start_session "$@"; fi ;;
+    *) start_session "$@" ;;
+  esac
 }
 
 main "$@"

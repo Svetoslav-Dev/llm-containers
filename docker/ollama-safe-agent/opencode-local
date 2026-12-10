@@ -1,6 +1,7 @@
 #!/bin/sh
-# Starts OpenCode against the local Ollama server. The launcher sets
-# OPENCODE_MODEL (ollama/<model>) and OLLAMA_BASE_URL.
+# Starts OpenCode (from the read-only software volume) against the local
+# Ollama server. The launcher sets OPENCODE_MODEL (ollama/<model>) and
+# OLLAMA_BASE_URL.
 #   ollama-safe                    interactive session
 #   ollama-safe exec "task ..."    one-shot task, then exit
 #   ollama-safe [opencode args]    anything else is passed to opencode
@@ -9,7 +10,7 @@ case "${1:-}" in
   exec|e)
     shift
     [ $# -gt 0 ] || { echo "Usage: ollama-safe exec \"task description\"" >&2; exit 2; }
-    exec opencode run "$*" ;;
+    exec /opt/agent-safe/current/bin/opencode run "$*" ;;
   *)
-    exec opencode "$@" ;;
+    exec /opt/agent-safe/current/bin/opencode "$@" ;;
 esac
