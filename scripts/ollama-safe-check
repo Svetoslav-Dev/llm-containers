@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Read-only preflight check for ollama-safe on Debian. It changes nothing; it
+# Read-only preflight check for ollama-safe on Debian, Ubuntu and Linux Mint. It changes nothing; it
 # reports what is present, what is missing, and what to read next.
 #   scripts/ollama-safe-check
 set -uo pipefail
@@ -14,14 +14,15 @@ echo "System"
 if [[ -r /etc/os-release ]]; then
   # shellcheck disable=SC1091
   . /etc/os-release
-  if [[ "${ID:-}" == debian ]]; then pass "Debian ${VERSION_ID:-?} (${VERSION_CODENAME:-?})"; else note "Not Debian (${PRETTY_NAME:-unknown}); the guide targets Debian"; fi
+  if [[ " ${ID:-} ${ID_LIKE:-} " == *" debian "* ]]; then pass "${PRETTY_NAME:-$ID}"; else note "Not Debian-based (${PRETTY_NAME:-unknown}); the guide targets Debian, Ubuntu and Mint"; fi
 fi
 mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
 mem_gb=$(( mem_kb / 1024 / 1024 ))
 if (( mem_gb >= 30 )); then pass "RAM: ${mem_gb} GB"; else note "RAM: ${mem_gb} GB; the default model wants ~32 GB (or set OLLAMA_SAFE_MODEL=devstral-small-2:24b)"; fi
-for tool in nsenter iptables realpath sha256sum git; do
+for tool in nsenter iptables flock realpath sha256sum git; do
   if have "$tool"; then pass "$tool found"; else bad "$tool missing (docs/ollama.md, setup step 1)"; fi
 done
+if [[ -d /sys/module/br_netfilter ]]; then pass "br_netfilter loaded"; else bad "br_netfilter not loaded: sudo modprobe br_netfilter (docs/linux.md)"; fi
 if have setfacl; then pass "setfacl found (for the GPU udev rule)"; else note "setfacl missing: sudo apt install acl (needed for the GPU udev rule)"; fi
 
 echo "Rootless Docker"
@@ -60,6 +61,7 @@ else
   for image in ollama-safe-server ollama-safe; do
     if docker image inspect "$image" >/dev/null 2>&1; then pass "image $image built"; else bad "image $image missing (docs/ollama.md, setup step 5)"; fi
   done
+  if docker volume inspect ollama-safe-software >/dev/null 2>&1; then pass "OpenCode software volume exists (check with: ollama-safe --version)"; else note "OpenCode not installed yet: ollama-safe update (docs/ollama.md, setup step 6)"; fi
 fi
 
 echo "AMD GPU"

@@ -1,7 +1,10 @@
 # Adds QEMU and OS-build tools on top of an existing agent image. Build it once
 # per agent image, for example:
 #   docker build --build-arg BASE=claude-safe -t claude-safe-vm docker/vm-tools
-# The launchers use these images only in VM mode (AGENT_SAFE_VM=1).
+# The launchers use these images only in VM mode (AGENT_SAFE_VM=1). The agent
+# software comes from the same read-only software volume as normal sessions;
+# it is compatible because this image is built on top of the agent image.
+# Rebuild it after rebuilding its base image.
 ARG BASE
 FROM ${BASE}
 RUN apt-get update && apt-get install -y --no-install-recommends \

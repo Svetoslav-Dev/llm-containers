@@ -1,219 +1,208 @@
 # LLM-Containers
 
-Run AI coding agents (**Claude Code**, **ChatGPT's Codex CLI**, and a **local model agent on your own GPU**) inside locked-down **rootless Docker** containers. Each agent sees only the project you start it in. It cannot reach your home directory, your other projects, your local network or the files it shouldn't read.
+**Run AI coding agents in a sandbox, so they can work on one project and nothing else.**
 
-All three launchers open the selected project at `/workspace/<folder-name>`. For example, launching from `~/Desktop/Projects/my-app` opens `/workspace/my-app` inside the container.
+LLM-Containers starts **Claude Code**, **OpenAI Codex CLI** or **OpenCode with a local model on your own GPU** inside a locked-down rootless Docker container. The agent can read and edit the project folder you start it in, and use the internet. It cannot see your home directory, SSH keys, other projects, `.env` files or your local network.
 
-Targets Debian, Ubuntu and Linux Mint, plus Windows 11 through WSL2. The repository contains only Dockerfiles, launcher scripts and documentation: no credentials, volumes or project data.
+It works on Debian, Ubuntu and Linux Mint, and on Windows 11 through WSL2. The repository contains only Dockerfiles, one launcher script, tests and documentation.
 
-> **Status:** the launchers are checked by an automated test suite that simulates Docker (`python3 scripts/test-launchers-with-mock-docker.py`). Building the images and running them on a real rootless Docker host, including the GPU parts, still needs the [validation checklist](docs/validation.md). Treat this as a reviewed configuration, not a guarantee.
+## Why use it
+
+Coding agents run commands, install packages and execute your tests. Running them directly on your machine gives them everything your user account can reach. Here, the worst a misbehaving agent can do is damage the one project it was started in.
+
+| The agent **can** | The agent **cannot** |
+| --- | --- |
+| Read and edit the current project | See your home folder, `~/.ssh`, browser data or other projects |
+| Use the internet (APIs, npm, Composer, Git hosts) | Reach your router, NAS, printer, Tailscale or host services |
+| Run servers, databases and VMs inside its container | Read `.env` files, private keys and credential files (they appear empty) |
+| Keep its own login between sessions | Change its own executable, control Docker, or get root on your machine |
 
 ## The agents
 
-| Command | Agent | Image | Toolchain in the image | Login stored in |
-| --- | --- | --- | --- | --- |
-| `claude-safe` | Claude Code | `claude-safe` | PHP 8.3, Composer, Node.js 22 | `claude-safe-php-home` |
-| `chatgpt-safe` | OpenAI Codex CLI (ChatGPT sign-in) | `codex-safe` | Node.js 22, Git, ripgrep | `chatgpt-safe-shared-home` |
-| `ollama-safe` | [OpenCode](https://opencode.ai) on local models via Ollama | `ollama-safe` | Node.js, Python, Git | `ollama-safe-home` (no account) |
+| Command | Agent | Tools in the image |
+| --- | --- | --- |
+| `claude-safe` | Claude Code | PHP 8.3, Composer, Node.js 22 |
+| `codex-safe` | OpenAI Codex CLI, signed in with ChatGPT | Node.js 22, Git, ripgrep |
+| `ollama-safe` | [OpenCode](https://opencode.ai) with a local model through Ollama (no account, nothing sent to an AI vendor) | Node.js 22, Python, Git |
 
-All three commands are one script, `launchers/agent-safe`, installed under each name; the name it is started as selects the image and login volume. Its sections are labelled `[ALL AGENTS]`, `[PER AGENT]`, `[ollama-safe ONLY]` or `[chatgpt-safe ONLY]`, so you can see which code applies to which agent. `ollama-safe` is the fallback for when the cloud services are down: it runs open models on your GPU, so your prompts and code are not sent to an AI vendor.
+All three commands are the same script, `launchers/agent-safe`, installed under different names. The name you run it as selects the agent.
 
-## Quick start (Claude or ChatGPT)
+## How it is put together
 
-Requires rootless Docker; see the [Linux guide](docs/linux.md) or the [Windows WSL2 guide](docs/windows.md).
+Each agent is made of three separate parts, so each can change without touching the others:
+
+| Part | Holds | Changes when | Writable in a session? |
+| --- | --- | --- | --- |
+| **Docker image** (`claude-safe`, `codex-safe`, `ollama-safe`) | Operating system, language runtimes, dev tools | You run `docker build` (rarely) | No |
+| **Software volume** (`<agent>-software`) | The agent CLI itself | You run `<agent> update` | **No**, read-only |
+| **Home volume** (`claude-safe-php-home`, `chatgpt-safe-shared-home`, `ollama-safe-home`) | Login, settings, session history | The agent uses it | Yes |
+
+Updating an agent never rebuilds an image, and the agent can't modify or replace its own executable.
+
+## Quick start
+
+You need **rootless Docker** and the `br_netfilter` kernel module. If you don't have them yet, follow the [Linux guide](docs/linux.md) or the [Windows (WSL2) guide](docs/windows.md) first.
+
+**1. Build the images** you want, from the repository folder:
 
 ```bash
-docker build -t claude-safe docker/claude-safe-agent    # build the images you need
-docker build -t codex-safe  docker/chatgpt-safe-agent
-mkdir -p ~/.local/bin
-install -m 700 launchers/agent-safe ~/.local/bin/claude-safe    # one script, installed
-install -m 700 launchers/agent-safe ~/.local/bin/chatgpt-safe   # under each name
+docker build -t claude-safe docker/claude-safe-agent
+docker build -t codex-safe  docker/codex-safe-agent
+```
 
-# once: put ~/.local/bin on your PATH so the commands work from any folder
+**2. Install the commands** into `~/.local/bin`, and put that folder on your `PATH` (once):
+
+```bash
+mkdir -p ~/.local/bin
+install -m 700 launchers/agent-safe ~/.local/bin/claude-safe
+install -m 700 launchers/agent-safe ~/.local/bin/codex-safe
+
 grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' ~/.bashrc \
   || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
-source ~/.bashrc                 # reload in this terminal (new terminals do it themselves)
-
-mkdir -p ~/Desktop/Projects/myapp && cd ~/Desktop/Projects/myapp
-claude-safe                      # sign in once; the login is kept in a Docker volume
-chatgpt-safe login               # ChatGPT: device-code sign-in, once
-chatgpt-safe
+source ~/.bashrc
 ```
 
-Run the launchers from a folder **inside** `~/Desktop/Projects` (or set `PROJECTS_ROOT`). They refuse to start anywhere else. After updating this repository, run the `install` lines again: the installed commands are copies. For the local GPU agent, follow the [ollama-safe guide](docs/ollama.md).
+**3. Install the agent software** (from any folder):
 
-## How the agents are isolated from your machine
+```bash
+claude-safe update
+codex-safe update
+```
 
-Every launch puts four layers between the agent and your machine:
+**4. Start an agent from a project folder.** Projects must be inside `~/Desktop/Projects` (or set `PROJECTS_ROOT`):
 
-1. **Rootless Docker.** The Docker daemon runs as your ordinary user inside a user namespace, so "root" in a container is your unprivileged user on the host, not real root.
-2. **Container restrictions.** Read-only image, all Linux capabilities dropped, `no-new-privileges`, and memory and process limits.
-3. **Minimal mounts.** Only the current project folder and the agent's own login volume. Your home directory, SSH keys, other projects and the Docker socket are never mounted. Inside the project, `.env` files, private keys and credential files are covered by empty read-only files.
-4. **Internet, but no local network.** Agents get their own Docker network. On every launch, firewall rules inside rootless Docker's network namespace reject traffic to your LAN, router, VPN/Tailscale ranges and host services. If the rules can't be applied, the launcher refuses to start.
+```bash
+mkdir -p ~/Desktop/Projects/my-app && cd ~/Desktop/Projects/my-app
+
+claude-safe            # Claude Code: sign in the first time
+codex-safe login       # ChatGPT: one-time sign-in with a device code
+codex-safe             # Codex
+```
+
+The project opens inside the container at `/workspace/my-app`. Logins are kept in the home volumes, so you sign in only once.
+
+For the local GPU agent, follow the [ollama-safe guide](docs/ollama.md).
+
+**Upgrading from an earlier version of this repository?** Follow the one-time [migration steps](docs/updating.md#migrating-from-the-previous-version). Your logins, models and VM disks are kept.
+
+## Everyday commands
+
+```bash
+# Start an agent in the current project
+claude-safe
+codex-safe
+ollama-safe
+
+# Agent software (works from any folder)
+claude-safe --version                   # installed version (and the previous one)
+claude-safe update                      # update to the latest release
+claude-safe update 2.1.300              # install or switch back to a specific version
+
+# Codex sign-in (works from any folder)
+codex-safe login
+codex-safe status
+
+# Open a dev server from your browser (http://localhost:8000)
+AGENT_SAFE_PORTS=8000,5173 claude-safe
+
+# Let the agent see one hidden file for this session
+AGENT_SAFE_SHOW=.env.testing claude-safe
+
+# VM mode: QEMU inside the sandbox, with KVM acceleration
+AGENT_SAFE_VM=1 AGENT_SAFE_KVM=1 claude-safe
+
+# Local model server (ollama-safe only)
+ollama-safe server start | status | stop | list | ps
+ollama-safe server pull qwen3.6:35b
+```
+
+Anything else you type after the command is passed to the agent, for example `claude-safe --help`.
+
+## Settings
+
+Put settings in front of the command, for example `AGENT_SAFE_PORTS=8000 claude-safe`.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `PROJECTS_ROOT` | `~/Desktop/Projects` | The only folder whose subfolders can be opened |
+| `AGENT_SAFE_PORTS` | none | Comma-separated ports to open on `127.0.0.1` for your browser. The server in the container must listen on `0.0.0.0` |
+| `AGENT_SAFE_SHOW` | none | Colon-separated paths of hidden files to show for this session, for example `.env.testing` |
+| `AGENT_SAFE_VM` | `0` | `1` turns on [VM mode](docs/vm.md) |
+| `AGENT_SAFE_KVM` | `0` | `1` passes `/dev/kvm` through in VM mode |
+| `AGENT_SAFE_VM_MEMORY` | `12g` | Memory limit in VM mode |
+| `OLLAMA_SAFE_MODEL` | `qwen3.6:35b` | Model used by `ollama-safe` ([more settings](docs/ollama.md#settings)) |
+
+To hide more files or folders from the agent, list them, one per line, in a `.agent-safe-hide` file in the project.
+
+## How the sandbox works
 
 ```text
-┌──────────────────────────────── Your machine (Debian / WSL2) ────────────────────────────────┐
-│                                                                                              │
-│  real root ── kernel, system files, other users            NOT reachable from containers     │
-│                                                                                              │
-│  your user ─┬─ ~/.ssh, ~/.bashrc, browser, other files      NOT mounted                      │
-│             ├─ ~/Desktop/Projects/                          root itself is refused           │
-│             │     ├─ project-a/  <──────── bind mount ──────────────┐   only the folder      │
-│             │     │    └─ .env, *.pem, id_ed25519 ... hidden ───────┤   you launched from    │
-│             │     └─ project-b/             (not mounted now)       │                        │
-│             │                                                       │                        │
-│             └─ rootless dockerd  (user namespace: container root = your user, no host root)  │
-│                   │                                                 │                        │
-│   ┌───────────────┴─────────────────────────────────────────────────┼─────────────────────┐  │
-│   │ container: claude-safe / chatgpt-safe / ollama-safe             │                     │  │
-│   │                                                                 v                     │  │
-│   │   /workspace/project-a <── project-a (read/write, secrets shown as empty files)                │  │
-│   │   /home/...   <── named volume: login + settings for this launcher only               │  │
-│   │   /tmp        <── 1 GB tmpfs (gone on exit)                                           │  │
-│   │   /  (image)  <── read-only                                                           │  │
-│   │                                                                                       │  │
-│   │   --cap-drop ALL   --security-opt no-new-privileges   --memory 4g   --pids-limit 512  │  │
-│   │   no Docker socket   no --privileged   no host network   no devices                   │  │
-│   └───────────────────────────────────────────┬───────────────────────────────────────────┘  │
-│                                               │ network "agent-safe"                         │
-│                               ┌───────────────┴───────────────┐                              │
-│                               │ LAN filter (applied at launch)│                              │
-│                               └───────┬───────────────┬───────┘                              │
-│   router, NAS, printer, other PCs,    │               │                                      │
-│   host services, Tailscale <── no ────┘               │                                      │
-│   (10/8 172.16/12 192.168/16 100.64/10 169.254/16 127/8 multicast)                           │
-└───────────────────────────────────────────────────────┼──────────────────────────────────────┘
-                                                        v yes
-                               internet: Anthropic / OpenAI APIs, package registries, Git hosts
+  ~/Desktop/Projects/my-app ──────────> /workspace/my-app   (read/write, secrets look empty)
+  home volume (login) ────────────────> /home/<agent>       (read/write)
+  software volume (agent CLI) ────────> /opt/agent-safe     (read-only)
+                                         │
+                       ┌─────────────────┴─────────────────┐
+                       │ container                         │
+                       │  read-only image, no capabilities │
+                       │  4 GB RAM, 512 processes, no IPv6 │
+                       │  no Docker socket, no devices     │
+                       └─────────────────┬─────────────────┘
+                                         │
+                    internet: yes ◄──────┴──────► your LAN and host: no
 ```
 
-`ollama-safe` works the same way. It also joins a private network to reach its local model server, described in [ollama-safe](#ollama-safe-local-agent-on-your-gpu) below.
+1. **Rootless Docker:** "root" inside the container is your ordinary user on the host.
+2. **A restricted container:** read-only image, all Linux capabilities dropped, `no-new-privileges`, Docker's default seccomp profile, memory and process limits.
+3. **Minimal mounts:** only the project folder, the agent's login volume and its read-only software volume. Secret files in the project are covered by empty read-only files.
+4. **No local network:** firewall rules in rootless Docker's network namespace block private, loopback, link-local and VPN address ranges, and traffic between containers. If the rules can't be applied, the launcher refuses to start.
 
-### What happens when you run a launcher
+The details, including updates and the limits of each protection, are in [How the sandbox works](docs/security.md).
 
-```text
- $ cd ~/Desktop/Projects/project-a && claude-safe
-                     │
-                     v
-   resolve real paths (symlinks followed) ── outside PROJECTS_ROOT, or the root itself? ──> refuse
-                     │
-                     v
-   docker info reports name=rootless? ───────────────────────────────── no ──> refuse
-                     │ yes
-                     v
-   installed name selects the image and home volume ── unknown name ───> refuse
-     claude-safe    -> claude-safe   + claude-safe-php-home
-     chatgpt-safe   -> codex-safe    + chatgpt-safe-shared-home
-     ollama-safe    -> ollama-safe   + ollama-safe-home   (needs `ollama-safe server start`)
-                     │
-                     v
-   apply LAN filter in rootless Docker's namespace ── fails or IPv6 on ─> refuse
-                     │
-                     v
-   find .env / keys / credential files (+ .agent-safe-hide) -> cover with empty read-only files
-                     │
-                     v
-   docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges ...
-              --network agent-safe   -v project-a:/workspace/project-a   -v <home volume>:/home/<agent>
-                     │
-                     v
-   agent runs in /workspace/project-a; the container is deleted on exit (the volumes stay)
-```
+## What it does not protect against
 
-### Each agent keeps its own login
+- **The project itself:** the agent can change or delete anything in the project that isn't hidden. Commit or back up first.
+- **Secrets in other places:** files are hidden by name. Secrets inside source files, in Git history, in files created during the session, or in `node_modules`, `vendor`, `.git` and `target` are visible.
+- **Uploading your code:** any agent with internet access can send project contents to a public server, including `ollama-safe`.
+- **Shared logins:** each agent's login volume is shared by all projects you use it with, so code running in one project can read that login.
+- **Kernel bugs:** a container escape through a kernel or runtime vulnerability is still possible. Rootless mode limits it to your user account. `AGENT_SAFE_KVM=1` and the GPU in `ollama-safe` add kernel attack surface.
 
-```text
-   claude-safe ───> claude-safe-php-home       (Claude login, PHP image)
-   chatgpt-safe ──> chatgpt-safe-shared-home   (ChatGPT/Codex login)
-   ollama-safe ───> ollama-safe-home           (settings only; no account)
+## Updating
 
-   Volumes are never shared between launchers. Each one is shared across projects
-   used with that launcher, so code in any of those projects can read that login.
-```
+| What changed | What to run | Rebuild an image? |
+| --- | --- | --- |
+| A new agent release | `claude-safe update` (or `codex-safe`, `ollama-safe`) | No |
+| This repository (`git pull`) | The `install` lines again: installed commands are copies | Only if a Dockerfile changed |
+| Tools in the image (PHP, Node.js, system packages) | `docker build ...`, then the `-vm` image if you use VM mode | Yes |
+| The Ollama model server | See [ollama-safe: updating](docs/ollama.md#updating) | Yes, `ollama-safe-server` |
 
-### What the agent can still reach
+Updates install into a staging folder, check that the new executable runs and reports the right version, and only then switch to it. If anything fails, the old version stays active. See [updating](docs/updating.md) for versions, switching back and recovery.
 
-- **Inside its container:** anything it starts there is reachable on `localhost`, such as `php artisan serve`, `npm run dev`, a test database process, or a VM guest.
-- **From your browser:** to open a dev server it runs, publish the port to `127.0.0.1` only, for example `AGENT_SAFE_PORTS=8000,5173 claude-safe`, then open `http://localhost:8000`. The server inside the container must listen on `0.0.0.0`.
-- **Hidden files:** to give the agent one specific hidden file for a session, set `AGENT_SAFE_SHOW=".env.testing"` (colon-separated). To hide more files or folders, list them in `.agent-safe-hide` in the project. That file can add hides but never remove them.
-
-```text
-  agent ──> localhost:8000 inside the container             yes  its own servers, DBs, VMs
-  agent ──> api.anthropic.com / registry.npmjs.org          yes  internet
-  agent ──> 192.168.1.1 (router), 192.168.1.20 (NAS)        no   rejected
-  agent ──> your host's services, other containers' ports   no   rejected
-  you   ──> http://127.0.0.1:8000  (AGENT_SAFE_PORTS=8000)  yes  only on this machine
-```
-
-### What this does *not* protect against
-
-- **The project itself:** the agent can read and change everything in the mounted project except the hidden files. Hiding is pattern-based: `.env*` (except examples such as `.env.example`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.kdbx`, SSH private keys, `auth.json`, `credentials.json`, `.netrc`, `.pgpass` and Terraform state and variables. `node_modules`, `vendor`, `.git` and `target` are not scanned. Secrets in other files, in Git history or in files the agent creates are not hidden, so keep production secrets out of development projects.
-- **Code it runs:** dependency install scripts, build tools and tests run inside the sandbox with the agent's access.
-- **Uploads:** agents with internet access can send project contents out, including `ollama-safe` (whose model runs locally, but which can still reach the internet).
-- **IPv6:** the LAN filter covers IPv4, so the agent network refuses to start if IPv6 is enabled on it.
-- **Container escapes:** a kernel or container-runtime vulnerability could still allow an escape. Rootless mode limits that to your user account.
-- **KVM in VM mode:** `AGENT_SAFE_KVM=1` gives the agent the host kernel's KVM interface, which is extra kernel attack surface. Use it only when you need fast VMs.
-- **GPU drivers:** the `ollama-safe` model server talks directly to the GPU driver in your kernel. It runs no project code, but a compromised Ollama could attack the driver.
-
-## VM mode: testing operating systems
-
-Set `AGENT_SAFE_VM=1` to give the agent QEMU inside its container, a large persistent disk volume for this project at `/vm`, and more memory. `AGENT_SAFE_KVM=1` additionally passes `/dev/kvm` for hardware acceleration. The guest runs *inside* the sandbox, so the agent never gets Docker or libvirt control of your host.
-
-```text
-  AGENT_SAFE_VM=1 [AGENT_SAFE_KVM=1] claude-safe
-  ┌───────────────── container (same restrictions as above) ─────────────────┐
-  │  /workspace/myos <── project folder: kernel, bootloader, ISO build output     │
-  │  /vm        <── volume claude-safe-vm-<project>-<hash>: qcow2 disks      │
-  │  /dev/kvm   <── only with AGENT_SAFE_KVM=1                               │
-  │                                                                          │
-  │   vmctl boot myos --iso /workspace/myos/os.iso                                │
-  │     └─> qemu-system-x86_64 ─> ┌ guest OS ───────────────────────────┐    │
-  │                               │ serial console -> agent terminal    │    │
-  │                               │ user-mode NAT; no host ports opened │    │
-  │                               └─────────────────────────────────────┘    │
-  └──────────────────────────────────────────────────────────────────────────┘
-```
-
-See the [VM mode guide](docs/vm.md) for building the VM images, disk space, KVM under rootless Docker, and working with disk images without `mount`.
-
-## ollama-safe: local agent on your GPU
-
-When Anthropic or OpenAI is unavailable, `ollama-safe` gives you an autonomous coding agent backed by open models running on your own GPU, for example a 16 GB AMD card through ROCm. It needs no account. The agent is [OpenCode](https://opencode.ai), an open-source agent similar to Claude Code, locked to a policy the project cannot change. The default model is `qwen3.6:35b`.
-
-**Your prompts and code go to a model on your own GPU, not to an AI vendor.** The agent otherwise has the same internet access and LAN filter as the other two agents. The model server is the only container with the GPU, it is reachable only by `ollama-safe` agents, and it goes online only while you run `ollama-safe server pull`.
-
-```text
- ollama-safe server start                      cd ~/Desktop/Projects/myapp && ollama-safe
-          │                                                    │
-          v                                                    v
- ┌ ollama-server ─────────────┐  agent-ollama (internal) ┌ ollama-safe agent ───────────┐
- │ Ollama + ROCm, GPU devices │<─────────────────────────│ OpenCode, project only    │
- │ models volume              │                          │ no GPU, no login             │
- └────────────┬───────────────┘                          └──────────────┬───────────────┘
-              v only during `server pull`                               v agent-safe (LAN filter)
-        registry yes  LAN no                                    internet yes   your LAN no
-```
-
-The [ollama-safe guide](docs/ollama.md) covers step-by-step setup on Debian, model choice and settings. `scripts/ollama-safe-check` shows what is still missing.
+Never run `docker volume prune` or `docker system prune --volumes`: they delete logins, agent software, models and VM disks.
 
 ## Documentation
 
 | Guide | What it covers |
 | --- | --- |
-| [Linux](docs/linux.md) | Rootless Docker on Debian/Ubuntu/Mint, building images, installing launchers and adding them to `PATH` |
-| [Windows 11 (WSL2)](docs/windows.md) | Running the Linux launchers inside WSL2 |
-| [Authentication](docs/authentication.md) | How logins persist in Docker volumes, and the sharing trade-off |
-| [VM mode](docs/vm.md) | QEMU, `vmctl`, disk space, KVM |
-| [ollama-safe](docs/ollama.md) | Local agent: Debian setup, model server, model choice |
-| [Validation](docs/validation.md) | Checklist for testing on a real host |
-| [Troubleshooting](docs/troubleshooting.md) | Known errors and safe diagnostics |
+| [Linux setup](docs/linux.md) | Rootless Docker on Debian/Ubuntu/Mint, kernel requirements, building and installing |
+| [Windows 11 (WSL2)](docs/windows.md) | Running the launchers inside WSL2 |
+| [Updating](docs/updating.md) | Agent updates, versions, switching back, migration from the previous version |
+| [How the sandbox works](docs/security.md) | Isolation layers, network filter, hidden files, limits |
+| [Logins](docs/authentication.md) | Where logins are kept, sharing between projects, login problems |
+| [ollama-safe](docs/ollama.md) | Local agent on your GPU: setup, models, settings |
+| [VM mode](docs/vm.md) | QEMU, `vmctl`, disk images, KVM |
+| [Troubleshooting](docs/troubleshooting.md) | Error messages and fixes |
+| [Validation](docs/validation.md) | Checklist for testing on a real machine |
 
-## Contributing and keeping your copy clean
+## Project status
 
-- **Never commit secrets:** no Docker volumes, `.env` files, Claude/ChatGPT authentication files, SSH keys, private project data or session logs. `.gitignore` covers the common ones; check `git diff --cached` before every commit.
-- **Keep the protections:** changes must keep the protections described in [How the agents are isolated](#how-the-agents-are-isolated-from-your-machine). Run `python3 scripts/test-launchers-with-mock-docker.py` before sending them.
-- **Dockerfile lint:** GitHub Actions checks every Dockerfile with hadolint on each push and pull request (`.github/workflows/lint.yml`).
-- **Mind your commit email:** Git records your address in every commit. Use your GitHub `noreply` address if you don't want it published.
+`bash scripts/test-launchers-with-mock-docker.sh` tests the launcher against simulated `docker`, `nsenter` and `npm` commands. That covers the arguments given to Docker and the update logic, but no real container. Building the images and running them on a real rootless Docker host, including the LAN filter, GPU and VM mode, still needs the [validation checklist](docs/validation.md). Treat this as a reviewed configuration, not a guarantee.
+
+## Contributing
+
+- **Never commit secrets:** no Docker volumes, `.env` files, Claude or ChatGPT login files, SSH keys or session logs. Check `git diff --cached` before every commit.
+- **Keep the protections:** changes must not weaken [the sandbox](docs/security.md). Run `bash scripts/test-launchers-with-mock-docker.sh` before sending them.
+- **CI:** GitHub Actions runs hadolint on the Dockerfiles, ShellCheck on the scripts, and the launcher tests on every push and pull request.
+- **Your commit email is public:** use your GitHub `noreply` address if you don't want it published.
 
 ## License
 

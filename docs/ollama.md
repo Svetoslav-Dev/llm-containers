@@ -2,7 +2,7 @@
 
 `ollama-safe` runs [OpenCode](https://opencode.ai), an open-source coding agent similar to Claude Code, against models running **on your own GPU** through Ollama. It needs no account, sends your prompts and code to no AI vendor, and keeps working when the Anthropic and OpenAI services are down.
 
-It uses the same sandbox as `claude-safe` and `chatgpt-safe`: only the current project folder, a read-only image, dropped capabilities, hidden secret files, internet without your LAN, and optional [VM mode](vm.md).
+It uses the same sandbox as `claude-safe` and `codex-safe`: only the current project folder, a read-only image, dropped capabilities, hidden secret files, internet without your LAN, and optional [VM mode](vm.md).
 
 ## How it works
 
@@ -24,6 +24,7 @@ It uses the same sandbox as `claude-safe` and `chatgpt-safe`: only the current p
 
 - **The agent** (`ollama-safe` image) is where OpenCode runs and edits your project. It has the same internet access as the other agents, so it can install packages and clone repositories. It never gets the GPU.
 - **The model server** (`ollama-safe-server` image) runs the model on your GPU. It publishes no ports, only `ollama-safe` agents can reach it, and it is offline except while you run `ollama-safe server pull`. It keeps running between sessions so the model stays loaded.
+- **OpenCode itself** is in the `ollama-safe-software` volume, mounted read-only. `ollama-safe update` installs and updates it; see [updating](updating.md).
 - **OpenCode's settings are locked.** They live in `/etc/opencode/opencode.json` inside the read-only image, which project files cannot override. Updates and session sharing are off, web search and web fetch are denied, and access outside the project directory is denied. Editing files and running commands is allowed: the container is the security boundary.
 - **No credentials are stored.** The `ollama-safe-home` volume holds only OpenCode's settings and session history.
 
@@ -38,6 +39,10 @@ ollama-safe server pull qwen3.6:35b   # download a model
 ollama-safe server list               # downloaded models
 ollama-safe server ps                 # loaded models, and how much is on the GPU
 ollama-safe server stop               # stop the model server
+ollama-safe server run qwen3.6:35b    # chat with a model directly, for testing
+
+ollama-safe --version                 # installed OpenCode version
+ollama-safe update                    # update OpenCode (not Ollama, not the models)
 
 cd ~/Desktop/Projects/myapp
 ollama-safe                                  # interactive session
@@ -58,7 +63,7 @@ sudo apt install -y git curl ca-certificates uidmap dbus-user-session \
 
 Rootless Docker needs `uidmap`, `dbus-user-session`, `slirp4netns` and `iptables`. The launcher's LAN filter uses `iptables` and `nsenter` (part of Debian's base system). `acl` is for the GPU permission rule in step 3.
 
-### 2. Rootless Docker, version 26 or newer
+### 2. Rootless Docker, version 26 or newer, and br_netfilter
 
 `ollama-safe` needs Docker Engine **26 or newer**, which Debian 12's own `docker.io` package is not. Install Docker CE from Docker's repository **(admin)**, following [Docker's Debian instructions](https://docs.docker.com/engine/install/debian/):
 
@@ -99,6 +104,13 @@ docker info --format '{{json .SecurityOptions}}'   # must include "name=rootless
 ls "$XDG_RUNTIME_DIR/docker.pid"                   # must exist (used by the LAN filter)
 ```
 
+Load the `br_netfilter` kernel module, which the firewall between containers needs, now and at every boot **(admin)**:
+
+```bash
+sudo modprobe br_netfilter
+echo br_netfilter | sudo tee /etc/modules-load.d/br_netfilter.conf
+```
+
 ### 3. AMD GPU (admin)
 
 The `amdgpu` driver is in Debian's kernel; the firmware is a separate package:
@@ -137,8 +149,8 @@ Only the model server container is given these devices. You do **not** install R
 ### 4. Get the repository
 
 ```bash
-git clone <your-repo-url> ~/dev-sandbox-configs
-cd ~/dev-sandbox-configs
+git clone https://github.com/Svetoslav-Dev/llm-containers.git ~/llm-containers
+cd ~/llm-containers
 mkdir -p ~/Desktop/Projects     # the default projects folder (or set PROJECTS_ROOT)
 ```
 
@@ -149,15 +161,15 @@ From the repository folder. The images and the default model need about 40 GB of
 ```bash
 # model server: Ollama with ROCm
 docker build -t ollama-safe-server -f docker/ollama-safe-agent/Dockerfile.server docker/ollama-safe-agent
-# agent: OpenCode with its locked settings
+# agent: tools and OpenCode's locked settings (OpenCode itself comes in step 6)
 docker build -t ollama-safe docker/ollama-safe-agent
 ```
 
 - **No AMD GPU:** add `--build-arg OLLAMA_TAG=latest` to the server build.
-- **Repeatable builds:** once a combination works, pin it with `--build-arg OLLAMA_TAG=<version>-rocm` and `--build-arg OPENCODE_VERSION=<version>`.
+- **Repeatable builds:** once a combination works, pin the server with `--build-arg OLLAMA_TAG=<version>-rocm`, and OpenCode with `ollama-safe update <version>`.
 - **VM mode (optional):** `docker build --build-arg BASE=ollama-safe -t ollama-safe-vm docker/vm-tools`.
 
-### 6. Install the command
+### 6. Install the command and OpenCode
 
 ```bash
 mkdir -p ~/.local/bin
@@ -167,6 +179,13 @@ install -m 700 launchers/agent-safe ~/.local/bin/ollama-safe
 grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' ~/.bashrc \
   || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
+```
+
+Install OpenCode into its software volume (from any folder):
+
+```bash
+ollama-safe update
+ollama-safe --version
 ```
 
 Then run `scripts/ollama-safe-check`. It should report no failures.
@@ -239,7 +258,7 @@ Set these in front of the command, for example `OLLAMA_SAFE_MODEL=devstral-small
 | `OLLAMA_SAFE_SERVER_MEMORY` | `24g` | RAM limit of the model server, set at `server start`. Holds the part of the model that does not fit on the GPU |
 | `OLLAMA_SAFE_GIT_NAME`, `OLLAMA_SAFE_GIT_EMAIL` | your host Git identity, else `ollama-safe <ollama-safe@localhost>` | Author of the agent's commits |
 
-The settings shared with the other agents work the same way: `AGENT_SAFE_SHOW`, `AGENT_SAFE_PORTS`, `AGENT_SAFE_VM` and `AGENT_SAFE_KVM`. See the [README](../README.md#what-the-agent-can-still-reach) and [VM mode](vm.md).
+The settings shared with the other agents work the same way: `AGENT_SAFE_SHOW`, `AGENT_SAFE_PORTS`, `AGENT_SAFE_VM` and `AGENT_SAFE_KVM`. See the [README settings](../README.md#settings), [how the sandbox works](security.md) and [VM mode](vm.md).
 
 ## Choosing a model
 
@@ -256,7 +275,10 @@ The scores come from the vendors with different test setups, so compare them rou
 
 ## Updating
 
-- **OpenCode or Ollama:** rebuild the image (step 5). For the server, then run `ollama-safe server stop` and `ollama-safe server start`. New agent sessions use the new agent image automatically.
+- **OpenCode:** `ollama-safe update`, or `ollama-safe update <version>` for a specific version. No image rebuild, and it doesn't touch Ollama or the models.
+- **Ollama (the model server):** rebuild `ollama-safe-server` (step 5), then run `ollama-safe server stop` and `ollama-safe server start`. Downloaded models are kept.
+- **Models:** run `ollama-safe server pull <model>` again to get a newer build of a model. Nothing downloads models automatically.
+- **Tools in the agent image** (Node.js, Python, Git): rebuild `ollama-safe` (step 5), and `ollama-safe-vm` if you use VM mode.
 - **The launcher:** after `git pull`, repeat the `install` line from step 6.
 - **Your data is kept:** downloaded models (`ollama-safe-models`) and OpenCode's settings (`ollama-safe-home`) are in Docker volumes that rebuilds do not touch. Do not prune Docker volumes.
 
@@ -268,21 +290,22 @@ Run `scripts/ollama-safe-check` first. Common problems:
 | --- | --- |
 | `A rootless Docker engine is required` | `docker` talks to the root daemon. Run `docker context use rootless` |
 | `needs Docker Engine 26 or newer` | Debian's `docker.io` is installed. Use Docker's repository (step 2) |
-| `Cannot read the rootless dockerd PID` | Rootless Docker is not running. Check `systemctl --user status docker` |
+| `Could not apply the LAN filter ...` | Rootless Docker is not running, or `$XDG_RUNTIME_DIR/docker.pid` is missing. Check `systemctl --user status docker` |
 | `The local model server is not running` | Run `ollama-safe server start` |
 | `server status` shows no ROCm device, or "no compatible GPUs" | Firmware, kernel or GPU permissions (step 3), or the card is not yet supported by Ollama's ROCm build |
 | The model is slow and the GPU memory is full | Lower `OLLAMA_SAFE_CONTEXT`, or use a smaller model |
 | The agent can't use a model | Download it first with `ollama-safe server pull`; the server is offline otherwise |
-| `npm install -g @opencode/cli` fails during the build | The package name or version changed. Check OpenCode's install docs and update `docker/ollama-safe-agent/Dockerfile` |
+| `ollama-safe update` fails | Read the npm error above it. OpenCode stays at its previous version. See [updating](updating.md#when-something-goes-wrong) |
+| `OpenCode is not installed yet` | Run `ollama-safe update` |
 
 More in [troubleshooting](troubleshooting.md).
 
 ## Upgrading from an older version
 
-- **Image renamed:** the agent image is now `ollama-safe` (it was `ollama-safe-agent`, and `ollama-safe-agent-vm` for VM mode). Rebuild it, or rename the existing one with `docker tag ollama-safe-agent ollama-safe`.
+- **OpenCode moved out of the image:** rebuild `ollama-safe` (step 5) and run `ollama-safe update`. See the [migration steps](updating.md#migrating-from-the-previous-version). An old `ollama-safe-agent` image is no longer used; remove it with `docker image rm ollama-safe-agent` once everything works.
 - **Allowlist proxy removed:** if you ran it, remove it with `docker stop agent-proxy` and `docker image rm agent-safe-proxy`. `~/.config/agent-safe/proxy-allowlist` is no longer used.
 - **`scripts/ollama-safe` replaced:** its commands are now `ollama-safe server ...`, and the container is `ollama-server`. Stop an old one with `docker stop ollama-safe`. Downloaded models stay in the `ollama-safe-models` volume.
 
 ## Not tested on real hardware yet
 
-The image builds, GPU detection and access under rootless Docker, OpenCode's connection to Ollama, and the two-network setup have only been checked with a simulated Docker command (`scripts/test-launchers-with-mock-docker.py`). Use the [validation checklist](validation.md) on your machine.
+The image builds, GPU detection and access under rootless Docker, OpenCode's connection to Ollama, and the two-network setup have only been checked with simulated Docker, nsenter and npm commands (`scripts/test-launchers-with-mock-docker.sh`). Use the [validation checklist](validation.md) on your machine.

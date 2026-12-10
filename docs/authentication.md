@@ -1,76 +1,55 @@
-# Persistent sign-in for Codex and Claude
+# Logins
 
-## Bash aliases do not preserve authentication
+Each agent keeps its login in a **Docker named volume**, mounted as the agent's home folder. Volumes survive container restarts and image rebuilds, so you sign in once per agent, not once per session or project.
 
-A line such as `alias chatgpt-safe="$HOME/.local/bin/chatgpt-safe"` is only a shortcut to a script. **Login persistence comes from Docker named volumes**, which survive container removal and restarts.
+| Command | Login volume | Mounted at | How to sign in |
+| --- | --- | --- | --- |
+| `claude-safe` | `claude-safe-php-home` | `/home/claude` | Run `claude-safe` and follow the prompts |
+| `codex-safe` | `chatgpt-safe-shared-home` | `/home/codex` | `codex-safe login` (device code) |
+| `ollama-safe` | `ollama-safe-home` | `/home/opencode` | No account; holds OpenCode's settings only |
 
-The repository should contain **only scripts that configure volumes**, not the volumes themselves, token files, `auth.json`, browser cookies, or sign-in codes.
+Your host's `~/.claude`, `~/.codex` and home folder are never mounted, and volumes are never shared between different agents. The home volumes hold logins and settings only; the agent programs are in separate, read-only [software volumes](updating.md).
 
-## Codex: remember one ChatGPT login across projects
-
-For the shared-login design used by the current `chatgpt-safe` launcher, use the same volume in every session:
-
-```bash
-VOLUME='chatgpt-safe-shared-home'
-docker volume create "$VOLUME" >/dev/null
-```
-
-The main Codex `docker run` invocation must consistently include:
-
-```bash
---mount "type=volume,src=$VOLUME,dst=/home/codex" \
---env HOME=/home/codex \
---env CODEX_HOME=/home/codex/.codex \
---workdir /workspace/example \
-```
-
-It must also mount only the selected project to `/workspace/<folder-name>` (here, `/workspace/example`). `CODEX_HOME` must exist **and be writable** by the actual container user. The image contains `/home/codex/.codex`; Docker normally copies the image directory into a newly created empty volume on first mount. An existing volume may not contain that directory, so check its configuration and permissions if startup fails. Do not mount your host's `~/.codex` or home directory. This behavior still needs a real Docker runtime test.
-
-With a launcher that supports `login`, `status`, and normal startup:
+## ChatGPT (Codex)
 
 ```bash
 cd ~/Desktop/Projects/project-a
-chatgpt-safe login      # First sign-in via device authentication
-chatgpt-safe status     # Should report login status
-chatgpt-safe         # Normal start: no login command
-```
+codex-safe login        # first sign-in, with a device code (works from any folder)
+codex-safe status       # shows whether you are signed in
+codex-safe              # normal start
 
-Then change projects:
-
-```bash
 cd ~/Desktop/Projects/project-b
-chatgpt-safe         # Reuses the same named-volume login
+codex-safe              # same login, no new sign-in
 ```
 
-**Upgrading from the older `codex-safe-shared-home` volume:** the home volume is now `chatgpt-safe-shared-home`. Docker cannot rename volumes, so the first launch creates an empty volume and you sign in once with `chatgpt-safe login`. The old `codex-safe-shared-home` volume is left untouched; remove it yourself with `docker volume rm codex-safe-shared-home` only once the new login works and you no longer need it.
+`codex-safe login` uses Codex's device-code sign-in (`codex login --device-auth`) because the container can't receive a browser callback on `localhost`.
 
-If it still prompts, check which volume name and `CODEX_HOME` each launch uses. If sign-in expires, the user logs out, or the server revokes credentials, a new login may legitimately be required.
+The volume is still called `chatgpt-safe-shared-home` because the command used to be `chatgpt-safe`. Keeping the name keeps your login: `codex-safe` uses it without a new sign-in.
 
-**Security trade-off:** Every Codex session that mounts `chatgpt-safe-shared-home` can access the same Codex configuration and credentials. Separate source-code mounts do not protect that shared data from code executed within a container. For untrusted projects, prefer per-project volumes or separate identities.
+## Claude
 
-## Claude: persistent settings and sign-in
+Run `claude-safe` and follow Claude Code's sign-in prompts. The login is stored in `/home/claude`, inside the volume, and reused by every project.
 
-The `claude-safe` launcher uses `claude-safe-php-home`, mounted at `/home/claude`:
+## The trade-off of a shared login
 
-```bash
---mount "type=volume,src=$VOLUME,dst=/home/claude" \
---env HOME=/home/claude \
-```
+A login volume is shared by **every project** you open with that command. Code that runs in one project, such as a malicious `npm install` script, can read the login and use it. For a project you don't trust, either use a separate account, or remove the login afterwards and sign in again.
 
-Claude Code typically keeps settings in its home area; its exact configuration path can vary, and `CLAUDE_CONFIG_DIR` can override it. Ensure the actual settings location is within persistent storage, and avoid changing that path between launches. Never mount Codex's login volume into Claude.
+## You have to sign in again
 
-If Claude's launchers use different volume names, they will not automatically share authentication. Sharing Claude's home volume across trusted projects gives similar convenience and credential-sharing risks to Codex.
+- **After upgrading from a much older version:** before `chatgpt-safe-shared-home`, the ChatGPT volume was called `codex-safe-shared-home`. If `codex-safe status` says you are signed out, sign in once with `codex-safe login`. When it works, you can remove the old volume with `docker volume rm codex-safe-shared-home`.
+- **The session expired or was revoked:** sign in again. This is normal.
+- **Every launch asks again:** check that the volume exists and is reused: `docker volume ls`. If it is recreated each time, something is removing it (for example a `docker volume prune`).
 
-## Diagnosing login issues safely
+## Checking login problems safely
 
 ```bash
 docker volume ls
 docker volume inspect chatgpt-safe-shared-home
-bash -n ~/.local/bin/chatgpt-safe
+bash -n ~/.local/bin/codex-safe            # launcher syntax check
 ```
 
-Inspect **volume metadata and script arguments**, not the authentication file contents. Avoid pasting one-time codes or token-bearing logs into GitHub or chats.
+Look at volume metadata, not the files inside the volumes. Never paste sign-in codes, tokens or session logs into GitHub issues or chats.
 
-When a fresh project reports `CODEX_HOME ... path does not exist`, fix the launcher's volume initialization and user permissions; do not delete existing auth volumes. When Codex tries to open a `localhost` OAuth callback in a headless container, use the supported `codex login --device-auth` flow instead.
+If Codex reports `CODEX_HOME ... path does not exist`, the volume is missing its `.codex` folder or is not writable. Don't delete the volume to fix it: see [troubleshooting](troubleshooting.md#missing-codex-home-directory).
 
-Never use `docker volume prune` or `docker system prune --volumes` as an authentication troubleshooting step.
+**Never run `docker volume prune` or `docker system prune --volumes`** to fix a login problem: they delete every login and VM disk.
