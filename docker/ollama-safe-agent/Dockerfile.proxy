@@ -1,0 +1,9 @@
+# opencode-safe inference proxy: the only path from OpenCode to Ollama. It
+# forwards an exact allowlist of Ollama endpoints for locally installed models
+# (see proxy/inference-proxy.py). Python standard library only.
+#   docker build -t ollama-safe-proxy -f docker/ollama-safe-agent/Dockerfile.proxy docker/ollama-safe-agent
+FROM python:3.12-slim-bookworm
+COPY --chmod=755 proxy/inference-proxy.py /usr/local/bin/inference-proxy
+# Runs as nobody; the root filesystem is read-only at runtime.
+USER 65534:65534
+ENTRYPOINT ["python3", "-I", "/usr/local/bin/inference-proxy"]
