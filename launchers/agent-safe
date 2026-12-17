@@ -4,10 +4,11 @@
 # Install a copy of this file under the name of the agent you want; the name
 # it is started as decides which agent runs:
 #
-#   Command        Agent                   Image         Login volume
+#   Command        Agent                   Image         Home volume
 #   claude-safe    Claude Code             claude-safe   claude-safe-php-home
 #   chatgpt-safe   OpenAI Codex CLI        codex-safe    chatgpt-safe-shared-home
-#   ollama-safe    OpenCode + local model  ollama-safe   ollama-safe-home
+#   opencode-safe  OpenCode + local models ollama-safe   ollama-safe-home
+#   ollama-safe    deprecated name for opencode-safe (same profile and data)
 #
 #   install -m 700 launchers/agent-safe ~/.local/bin/claude-safe
 #
@@ -15,17 +16,22 @@
 #   1. run_agent      the steps of starting an agent, in order
 #   2. the steps      one function per step, in the same order
 #   3. networks       the Docker networks and the LAN filter
-#   4. model server   `ollama-safe server ...` (ollama-safe only)
+#   4. local models   `opencode-safe --setup|--pull|...` (opencode-safe only)
 #   5. main           at the very bottom: picks between 1 and 4
 #
 # Each section is tagged with who it applies to:
-#   [ALL AGENTS]          runs for claude-safe, chatgpt-safe and ollama-safe
+#   [ALL AGENTS]          runs for claude-safe, chatgpt-safe and opencode-safe
 #   [PER AGENT]           one line of settings per agent
-#   [ollama-safe ONLY]    the local model server and OpenCode settings
+#   [opencode-safe ONLY]  the local model server, proxy and OpenCode settings
 #   [chatgpt-safe ONLY]   Codex login shortcuts
 set -euo pipefail
 
 name=$(basename "$0")
+# opencode-safe and its old name ollama-safe are the same profile.
+case "$name" in
+  opencode-safe|ollama-safe) profile=opencode-safe ;;
+  *) profile=$name ;;
+esac
 
 # ============================================================================
 # [ALL AGENTS] Starting an agent, step by step
@@ -34,8 +40,8 @@ run_agent() {
   check_project_folder          # only inside ~/Desktop/Projects/<project>
   select_agent                  # image and login volume for this command
   configure_vm_mode             # optional: AGENT_SAFE_VM=1
-  configure_network             # internet yes, your LAN no
-  configure_ollama_agent        # ollama-safe only: model server, Git identity
+  configure_network             # internet yes, your LAN no (opencode-safe: offline)
+  configure_local_agent         # opencode-safe only: model server, proxy, Git identity
   configure_ports               # optional: AGENT_SAFE_PORTS=8000,5173
   hide_secrets                  # .env files, keys ... appear empty
 
@@ -79,7 +85,8 @@ check_project_folder() {
 # The volume keeps the agent's login and settings between sessions. Volume
 # names predate the image names; they are kept so existing logins still work.
 select_agent() {
-  case "$name" in
+  vm_prefix=$name
+  case "$profile" in
     # Claude Code (PHP 8.3, Composer, Node.js 22)
     claude-safe)
       image=claude-safe;  vm_image=claude-safe-vm
@@ -88,12 +95,13 @@ select_agent() {
     chatgpt-safe)
       image=codex-safe;   vm_image=codex-safe-vm
       home=/home/codex;   volume=chatgpt-safe-shared-home ;;
-    # OpenCode using the local Ollama model server (no account)
-    ollama-safe)
-      image=ollama-safe;  vm_image=ollama-safe-vm
+    # OpenCode using local models only (no account). Image, volume and VM
+    # volume names keep the old ollama-safe prefix so existing data is reused.
+    opencode-safe)
+      image=ollama-safe;  vm_image=ollama-safe-vm; vm_prefix=ollama-safe
       home=/home/opencode; volume=ollama-safe-home ;;
     *)
-      echo "Unknown launcher name '$name'; install as chatgpt-safe, claude-safe or ollama-safe." >&2
+      echo "Unknown launcher name '$name'; install as chatgpt-safe, claude-safe or opencode-safe." >&2
       exit 1 ;;
   esac
   # Limits for a normal session; VM mode raises them.
@@ -121,13 +129,14 @@ configure_vm_mode() {
     echo "AGENT_SAFE_VM_MEMORY must look like 8192m or 16g." >&2; exit 1
   fi
   pids=2048
-  # One disk volume per project: <launcher>-vm-<folder name>-<path hash>.
+  # One disk volume per project: <launcher>-vm-<folder name>-<path hash>
+  # (opencode-safe keeps the ollama-safe prefix).
   local slug hash
   slug=${project##*/}
   slug=${slug//[^A-Za-z0-9_.-]/-}
   slug=${slug:0:40}
   hash=$(printf '%s' "$project" | sha256sum | cut -c1-8)
-  vm_flags+=(--mount "type=volume,source=$name-vm-$slug-$hash,target=/vm")
+  vm_flags+=(--mount "type=volume,source=$vm_prefix-vm-$slug-$hash,target=/vm")
   if [[ "${AGENT_SAFE_KVM:-0}" == 1 ]]; then
     if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
       echo "AGENT_SAFE_KVM=1 needs /dev/kvm readable and writable by $(id -un)." >&2; exit 1
@@ -146,34 +155,39 @@ configure_network() {
 }
 
 # ============================================================================
-# [ollama-safe ONLY] Step: model, model-server network and Git identity
+# [opencode-safe ONLY] Step: local model stack, offline network, Git identity
 # ============================================================================
-configure_ollama_agent() {
-  [[ "$name" == ollama-safe ]] || return 0
-  if ! ollama_running; then
-    echo "The local model server is not running. Start it with: ollama-safe server start" >&2; exit 1
-  fi
-  local model=${OLLAMA_SAFE_MODEL:-qwen3.6:35b}
-  if [[ ! "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]; then
-    echo "OLLAMA_SAFE_MODEL must be an Ollama model name such as qwen3.6:35b." >&2; exit 1
-  fi
-  # OpenCode gets the same internet access as the other agents (agent-safe,
-  # LAN filtered) and also joins the private agent-ollama network to reach
-  # the model server. Nothing restricts which internet sites it can reach.
+configure_local_agent() {
+  [[ "$profile" == opencode-safe ]] || return 0
+  # OpenCode is offline: its only network is the private agent-opencode,
+  # where the one reachable service is the inference proxy. Never a
+  # download: a missing setup fails with the command to run.
   require_docker_26
-  net_flags=(--network agent-safe --network agent-ollama)
-  agent_env=(--env "OPENCODE_MODEL=ollama/$model"
-             --env "OLLAMA_BASE_URL=http://$ollama_container:11434/v1")
+  require_images "$image"
+  local_stack_up
+  installed_models
+  if (( ${#local_models[@]} == 0 )); then
+    echo "No local models are installed. Run once: opencode-safe --setup" >&2; exit 1
+  fi
+  local model
+  model=$(default_model)
+  if ! model_installed "$model"; then
+    echo "opencode-safe: default model $model is not installed; OpenCode will pick one of:" \
+         "${local_models[*]}. Install it with: opencode-safe --pull $model" >&2
+  fi
+  net_flags=(--network agent-opencode)
+  agent_env=(--env "OPENCODE_MODEL=ollama/$model")
 
   # Git identity for the agent's commits (there is no ~/.gitconfig in the
-  # container): OLLAMA_SAFE_GIT_NAME / OLLAMA_SAFE_GIT_EMAIL, else your host
-  # identity, else "ollama-safe". core.hooksPath adds the commit guard that
-  # refuses commits of hidden (emptied) secret files.
+  # container): OPENCODE_SAFE_GIT_NAME / OPENCODE_SAFE_GIT_EMAIL (or the old
+  # OLLAMA_SAFE_* names), else your host identity, else "opencode-safe".
+  # core.hooksPath adds the commit guard that refuses commits of hidden
+  # (emptied) secret files.
   local git_name git_email
-  git_name=${OLLAMA_SAFE_GIT_NAME:-$(git config --global --get user.name 2>/dev/null || true)}
-  git_email=${OLLAMA_SAFE_GIT_EMAIL:-$(git config --global --get user.email 2>/dev/null || true)}
-  git_name=${git_name:-ollama-safe}
-  git_email=${git_email:-ollama-safe@localhost}
+  git_name=${OPENCODE_SAFE_GIT_NAME:-${OLLAMA_SAFE_GIT_NAME:-$(git config --global --get user.name 2>/dev/null || true)}}
+  git_email=${OPENCODE_SAFE_GIT_EMAIL:-${OLLAMA_SAFE_GIT_EMAIL:-$(git config --global --get user.email 2>/dev/null || true)}}
+  git_name=${git_name:-opencode-safe}
+  git_email=${git_email:-opencode-safe@localhost}
   if [[ "$git_name$git_email" == *[$'\n\r']* ]]; then
     echo "Git user name and email must be single lines." >&2; exit 1
   fi
@@ -189,6 +203,9 @@ configure_ollama_agent() {
 # Lets your browser reach dev servers the agent runs, on 127.0.0.1 only.
 configure_ports() {
   [[ -n "${AGENT_SAFE_PORTS:-}" ]] || return 0
+  if [[ "$profile" == opencode-safe ]]; then
+    echo "AGENT_SAFE_PORTS is not available for opencode-safe: it publishes no ports." >&2; exit 1
+  fi
   if [[ ! "$AGENT_SAFE_PORTS" =~ ^[1-9][0-9]{0,4}(,[1-9][0-9]{0,4})*$ ]]; then
     echo "AGENT_SAFE_PORTS must be comma-separated port numbers, e.g. 8000,5173." >&2; exit 1
   fi
@@ -259,8 +276,8 @@ hide_secrets() {
 
   if (( ${#hidden[@]} )); then
     echo "agent-safe: hiding ${#hidden[@]} sensitive path(s) from the agent: ${hidden[*]}" >&2
-    # [ollama-safe ONLY] tell the commit guard which files are hidden.
-    if [[ "$name" == ollama-safe ]]; then
+    # [opencode-safe ONLY] tell the commit guard which files are hidden.
+    if [[ "$profile" == opencode-safe ]]; then
       local hidden_list
       hidden_list=$(IFS=:; printf '%s' "${hidden[*]}")
       agent_env+=(--env "AGENT_SAFE_HIDDEN=$hidden_list")
@@ -336,19 +353,27 @@ start_container() {
     --workdir "$workspace" "$image" "$@"
 }
 
+
 # ============================================================================
-# [ALL AGENTS] Networks and LAN filter (also used by the ollama model server)
+# [ALL AGENTS] Networks and LAN filter (also used by the local model stack)
 # ============================================================================
-# agent-safe:   internet access, no traffic between containers, LAN rejected.
-# agent-ollama: private (no internet); links ollama-safe agents to the model
-#               server, which has no other network.
+# agent-safe:     internet access, no traffic between containers, LAN
+#                 rejected. Used by claude-safe and chatgpt-safe, and by the
+#                 short-lived model download container.
+# agent-opencode: private (no internet); opencode-safe agents and the
+#                 inference proxy. The proxy is the only service there.
+# agent-ollama:   private (no internet); the inference proxy and the model
+#                 server. Agents are never attached to it.
 # The firewall rules are (re)applied inside rootless Docker's own network
 # namespace on every launch (no host root needed). Any failure stops the
 # launch.
 setup_networks() {
+  [[ -z "${networks_ready:-}" ]] || return 0
   agent_subnet=$(ensure_network agent-safe 0) || exit 1
   ollama_subnet=$(ensure_network agent-ollama 1) || exit 1
-  apply_lan_filter "$agent_subnet" "$ollama_subnet" || exit 1
+  opencode_subnet=$(ensure_network agent-opencode 1) || exit 1
+  apply_lan_filter "$agent_subnet" "$ollama_subnet" "$opencode_subnet" || exit 1
+  networks_ready=1
 }
 
 # Creates the Docker network $1 if needed and prints its IPv4 subnet.
@@ -379,7 +404,7 @@ ensure_network() {
 }
 
 # Installs the firewall rules inside rootless Docker's network namespace.
-apply_lan_filter() {  # agent_subnet ollama_subnet
+apply_lan_filter() {  # agent_subnet ollama_subnet opencode_subnet
   local pid_file dockerd_pid
   pid_file=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/docker.pid
   if ! dockerd_pid=$(cat -- "$pid_file" 2>/dev/null) || [[ ! "$dockerd_pid" =~ ^[0-9]+$ ]]; then
@@ -390,6 +415,7 @@ apply_lan_filter() {  # agent_subnet ollama_subnet
 set -euo pipefail
 agent_subnet=$1
 ollama_subnet=$2
+opencode_subnet=$3
 ipt() { iptables -w "$@"; }
 # chain NAME: create the rule list NAME, or empty it if it exists.
 chain() { ipt -N "$1" 2>/dev/null || true; ipt -F "$1"; }
@@ -415,10 +441,18 @@ done
 chain AGENT-SAFE-LOCAL
 #   allow replies to connections that are already open
 ipt -A AGENT-SAFE-LOCAL -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
-#   allow traffic between members (agents and the model server)
+#   allow traffic between members (the proxy and the model server)
 ipt -A AGENT-SAFE-LOCAL -d "$ollama_subnet" -j RETURN
 #   reject everything else
 ipt -A AGENT-SAFE-LOCAL -j REJECT --reject-with icmp-admin-prohibited
+
+# AGENT-SAFE-OPENCODE: traffic leaving the private agent network
+# (agent-opencode). Only its own members (agents and the proxy); this also
+# rejects routes towards agent-ollama, the other networks and the host.
+chain AGENT-SAFE-OPENCODE
+ipt -A AGENT-SAFE-OPENCODE -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+ipt -A AGENT-SAFE-OPENCODE -d "$opencode_subnet" -j RETURN
+ipt -A AGENT-SAFE-OPENCODE -j REJECT --reject-with icmp-admin-prohibited
 
 # AGENT-SAFE-IN: containers may not open connections into Docker's own
 # namespace (its gateway, or ports other containers published). DNS still
@@ -431,8 +465,10 @@ ipt -A AGENT-SAFE-IN -j REJECT --reject-with icmp-admin-prohibited
 # traffic aimed at the namespace itself.
 jump DOCKER-USER "$agent_subnet" AGENT-SAFE
 jump DOCKER-USER "$ollama_subnet" AGENT-SAFE-LOCAL
+jump DOCKER-USER "$opencode_subnet" AGENT-SAFE-OPENCODE
 jump INPUT "$agent_subnet" AGENT-SAFE-IN
 jump INPUT "$ollama_subnet" AGENT-SAFE-IN
+jump INPUT "$opencode_subnet" AGENT-SAFE-IN
 FIREWALL
   then
     echo "Could not apply the LAN filter in rootless Docker's network namespace; refusing to start." >&2
@@ -441,115 +477,400 @@ FIREWALL
 }
 
 # ============================================================================
-# [ollama-safe ONLY] Model server: `ollama-safe server start|stop|status|pull ...`
+# [opencode-safe ONLY] Local models: setup, downloads, model server, proxy
 # ============================================================================
-# Ollama runs in its own container with the GPU. It never runs project code,
-# publishes no ports, is reachable only by ollama-safe agents, and is offline
-# except during `server pull`. The other agents never use this section.
+# Three containers, none of which publishes a port:
+#   ollama-server    Ollama with the GPU and the models volume; only on
+#                    agent-ollama, so it never has internet. OLLAMA_NO_CLOUD=1.
+#   ollama-proxy     the inference proxy (allowlist of Ollama endpoints, local
+#                    models only); on agent-ollama and agent-opencode.
+#   ollama-download  short-lived, only during --setup / --pull: a second
+#                    Ollama on agent-safe (internet, LAN filtered) that writes
+#                    to the same models volume while the server is stopped.
+# Agents only ever join agent-opencode. The other launchers never use this.
 ollama_container=ollama-server
 ollama_image=ollama-safe-server
 ollama_volume=ollama-safe-models
+proxy_container=ollama-proxy
+proxy_image=ollama-safe-proxy
+download_container=ollama-download
+stack_version=2                       # label: started by this launcher version
+default_model_name=gpt-oss:20b        # a ~14 GB reasoning model with tool calling
+model_pattern='^[A-Za-z0-9][A-Za-z0-9._/-]*(:[A-Za-z0-9._-]+)?$'
+
+local_usage() {
+  cat >&2 <<'EOF'
+Usage:
+  opencode-safe                      start OpenCode in the current project (offline)
+  opencode-safe exec "task"          one task, then exit
+  opencode-safe [opencode args]      anything else is passed to OpenCode
+Management (on the host, never from inside the agent):
+  opencode-safe --setup [--model M] [--rebuild]
+                                     build missing images, download the default model once
+  opencode-safe --pull MODEL         download a model (temporarily online, separate container)
+  opencode-safe --models             list installed models
+  opencode-safe --remove MODEL [--yes]
+                                     delete a model (asks first unless --yes)
+  opencode-safe --status             model server, proxy, GPU and loaded models
+  opencode-safe --stop               stop the proxy and the model server
+Settings: OPENCODE_SAFE_MODEL, OPENCODE_SAFE_CONTEXT, OPENCODE_SAFE_SERVER_MEMORY,
+          OPENCODE_SAFE_GIT_NAME, OPENCODE_SAFE_GIT_EMAIL (see docs/ollama.md)
+EOF
+}
 
 container_running() {
   [[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" == true ]]
 }
 ollama_running() { container_running "$ollama_container"; }
-
-server_usage() {
-  echo "Usage: ollama-safe server start | stop | status | list | ps | pull MODEL | run MODEL" >&2
+proxy_running() { container_running "$proxy_container"; }
+container_label() {  # container label
+  docker inspect -f "{{index .Config.Labels \"$2\"}}" "$1" 2>/dev/null || true
 }
 
 # Docker 26+ no longer forwards outside DNS lookups for containers that are
-# only on private networks, which closes DNS as a way for the offline model
-# server to reach out. Refuse older engines.
+# only on private networks, which closes DNS as a way out for the offline
+# containers. Refuse older engines.
 require_docker_26() {
   local version
   version=$(docker version -f '{{.Server.Version}}' 2>/dev/null) || version=""
   if [[ ! "$version" =~ ^([0-9]+)\. ]] || (( BASH_REMATCH[1] < 26 )); then
-    echo "ollama-safe needs Docker Engine 26 or newer (found '${version:-unknown}')." >&2; exit 1
+    echo "opencode-safe needs Docker Engine 26 or newer (found '${version:-unknown}')." >&2; exit 1
   fi
 }
 
-server_main() {
-  local cmd=${1:-}
-  case "$cmd" in
-    start)
-      [[ $# == 1 ]] || { server_usage; exit 2; }
-      if ollama_running; then
-        echo "$ollama_container is already running."
-        exit 0
-      fi
-      server_start
-      ;;
-    stop)
-      [[ $# == 1 ]] || { server_usage; exit 2; }
-      exec docker stop "$ollama_container"
-      ;;
-    status)
-      [[ $# == 1 ]] || { server_usage; exit 2; }
-      if ! ollama_running; then echo "$ollama_container is not running."; exit 1; fi
-      echo "$ollama_container is running. GPU detection from its log:"
-      docker logs "$ollama_container" 2>&1 \
-        | grep -E 'inference compute|no compatible GPUs|amdgpu' | tail -n 5 || true
-      docker exec "$ollama_container" ollama ps
-      ;;
-    list|ps)
-      [[ $# == 1 ]] || { server_usage; exit 2; }
-      exec docker exec "$ollama_container" ollama "$cmd"
-      ;;
-    run)
-      [[ $# == 2 && "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]] || { server_usage; exit 2; }
-      local tty=(-i); [[ -t 0 && -t 1 ]] && tty+=(-t)
-      exec docker exec "${tty[@]}" "$ollama_container" ollama run "$2"
-      ;;
-    pull)
-      [[ $# == 2 && "$2" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]] || { server_usage; exit 2; }
-      ollama_running || { echo "$ollama_container is not running." >&2; exit 1; }
-      require_docker_26
-      setup_networks
-      # Online only for this download (through the LAN filter), then
-      # disconnected again, even if the download fails.
-      docker network connect agent-safe "$ollama_container"
-      trap 'docker network disconnect --force agent-safe "$ollama_container" >/dev/null 2>&1 || true' EXIT
-      echo "$ollama_container is online for this download only." >&2
-      docker exec "$ollama_container" ollama pull "$2"
-      ;;
-    *) server_usage; exit 2 ;;
-  esac
+# Settings, with the old OLLAMA_SAFE_* names as fallbacks.
+default_model() {
+  local model=${OPENCODE_SAFE_MODEL:-${OLLAMA_SAFE_MODEL:-$default_model_name}}
+  check_model_name "$model"
+  printf '%s\n' "$model"
+}
+context_length() {
+  local context=${OPENCODE_SAFE_CONTEXT:-${OLLAMA_SAFE_CONTEXT:-8192}}
+  if [[ ! "$context" =~ ^[1-9][0-9]{3,6}$ ]] || (( context < 2048 || context > 262144 )); then
+    echo "OPENCODE_SAFE_CONTEXT must be a token count from 2048 to 262144, e.g. 8192." >&2; exit 1
+  fi
+  printf '%s\n' "$context"
+}
+check_model_name() {
+  local model=$1
+  if [[ ${#model} -gt 200 || ! "$model" =~ $model_pattern ]]; then
+    echo "'$model' is not an Ollama model name such as $default_model_name." >&2; exit 2
+  fi
+  if [[ "$model" == *-cloud || "$model" == *:cloud ]]; then
+    echo "'$model' is an Ollama cloud model; opencode-safe only runs local models." >&2; exit 2
+  fi
 }
 
-server_start() {
-  local memory=${OLLAMA_SAFE_SERVER_MEMORY:-24g} context=${OLLAMA_SAFE_CONTEXT:-32768}
+# Fills local_models with the installed model names (server must be running).
+installed_models() {
+  local line
+  local_models=()
+  while read -r line; do
+    [[ -n "$line" ]] && local_models+=("$line")
+  done < <(docker exec "$ollama_container" ollama list | awk 'NR > 1 && $1 != "" { print $1 }')
+}
+model_installed() {  # model; uses local_models
+  local want=$1 m
+  [[ "$want" == *:* ]] || want+=":latest"
+  for m in "${local_models[@]}"; do
+    [[ "$m" == *:* ]] || m+=":latest"
+    [[ "$m" == "$want" ]] && return 0
+  done
+  return 1
+}
+
+require_images() {  # image...
+  local missing=() image
+  for image in "$@"; do
+    docker image inspect "$image" >/dev/null 2>&1 || missing+=("$image")
+  done
+  if (( ${#missing[@]} )); then
+    echo "Missing image(s): ${missing[*]}. Run once: opencode-safe --setup" >&2; exit 1
+  fi
+}
+
+# Starts the model server (offline) and the proxy, if they are not running.
+local_stack_up() {
+  require_images "$ollama_image" "$proxy_image"
+  setup_networks
+  local context
+  context=$(context_length)
+  if ollama_running; then
+    if [[ "$(container_label "$ollama_container" opencode-safe.stack)" != "$stack_version" ]]; then
+      echo "$ollama_container was started by an older launcher (without the cloud lock)." \
+           "Run 'opencode-safe --stop' and try again." >&2
+      exit 1
+    fi
+    local running_context
+    running_context=$(container_label "$ollama_container" opencode-safe.context)
+    if [[ "$running_context" =~ ^[0-9]+$ && "$running_context" != "$context" ]]; then
+      echo "opencode-safe: the model server runs with context $running_context, not $context;" \
+           "run 'opencode-safe --stop' first to change it." >&2
+      context=$running_context
+    fi
+  else
+    server_start "$context"
+  fi
+  if proxy_running && [[ "$(container_label "$proxy_container" opencode-safe.context)" != "$context" ]]; then
+    docker stop "$proxy_container" >/dev/null
+  fi
+  proxy_running || proxy_start "$context"
+}
+
+server_start() {  # context
+  local context=$1
+  local memory=${OPENCODE_SAFE_SERVER_MEMORY:-${OLLAMA_SAFE_SERVER_MEMORY:-24g}}
   local gpu=CPU gpu_flags=()
   if [[ ! "$memory" =~ ^[1-9][0-9]*[mg]$ ]]; then
-    echo "OLLAMA_SAFE_SERVER_MEMORY must look like 24g." >&2; exit 1
-  fi
-  if [[ ! "$context" =~ ^[1-9][0-9]{2,6}$ ]]; then
-    echo "OLLAMA_SAFE_CONTEXT must be a token count, e.g. 32768." >&2; exit 1
+    echo "OPENCODE_SAFE_SERVER_MEMORY must look like 24g." >&2; exit 1
   fi
   # The AMD GPU is used automatically when its devices exist. Only the server
-  # gets them; agent containers never do.
+  # gets them; agent and proxy containers never do.
   if [[ -c /dev/kfd && -d /dev/dri ]]; then
     gpu="AMD (ROCm)"
     gpu_flags=(--device /dev/kfd --device /dev/dri)
   else
-    echo "No AMD GPU devices (/dev/kfd, /dev/dri) found; the server will run on the CPU (slow)." >&2
+    echo "No AMD GPU devices (/dev/kfd, /dev/dri) found; the model server will run on the CPU (slow)." >&2
   fi
-  require_docker_26
-  setup_networks
-  # Offline: private network only. `server pull` connects it to the internet
-  # temporarily.
+  # Offline: private network only. Cloud models and web search are disabled.
+  # One loaded model at a time; /models in OpenCode switches by loading
+  # another one on demand, without restarting the server.
   docker run --detach --rm --name "$ollama_container" --cap-drop ALL \
     --security-opt no-new-privileges --read-only \
     --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g \
     --memory "$memory" --memory-swap "$memory" --pids-limit 512 \
     --network agent-ollama \
+    --label "opencode-safe.stack=$stack_version" --label "opencode-safe.context=$context" \
     --env OLLAMA_HOST=0.0.0.0:11434 --env OLLAMA_CONTEXT_LENGTH="$context" \
-    --env OLLAMA_KEEP_ALIVE=30m \
+    --env OLLAMA_NO_CLOUD=1 --env OLLAMA_KEEP_ALIVE=30m \
+    --env OLLAMA_MAX_LOADED_MODELS=1 --env OLLAMA_NUM_PARALLEL=1 \
     --env OLLAMA_FLASH_ATTENTION=1 --env OLLAMA_KV_CACHE_TYPE=q8_0 \
     "${gpu_flags[@]}" \
-    --mount "type=volume,source=$ollama_volume,target=/root/.ollama" "$ollama_image"
-  echo "$ollama_container started (running on: $gpu). Check with: ollama-safe server status"
+    --mount "type=volume,source=$ollama_volume,target=/root/.ollama" "$ollama_image" >/dev/null
+  # Wait until Ollama answers, so the model list that follows is real.
+  local tries=0
+  until docker exec "$ollama_container" ollama list >/dev/null 2>&1; do
+    tries=$((tries + 1))
+    if (( tries >= 60 )); then
+      echo "The model server did not become ready; see: docker logs $ollama_container" >&2; exit 1
+    fi
+    sleep 1
+  done
+  echo "opencode-safe: model server started (offline, running on: $gpu, context $context)." >&2
+}
+
+proxy_start() {  # context
+  docker run --detach --rm --name "$proxy_container" --cap-drop ALL \
+    --security-opt no-new-privileges --read-only --user 65534:65534 \
+    --memory 256m --memory-swap 256m --pids-limit 64 \
+    --sysctl net.ipv4.ip_forward=0 \
+    --network agent-ollama --network agent-opencode \
+    --label "opencode-safe.stack=$stack_version" --label "opencode-safe.context=$1" \
+    --env PROXY_CONTEXT_LENGTH="$1" --env PROXY_UPSTREAM_HOST="$ollama_container" \
+    "$proxy_image" >/dev/null
+}
+
+local_stop() {
+  local stopped=0
+  if proxy_running; then docker stop "$proxy_container" >/dev/null; stopped=1; fi
+  if ollama_running; then docker stop "$ollama_container" >/dev/null; stopped=1; fi
+  if (( stopped )); then
+    echo "Stopped the inference proxy and the model server. Running OpenCode sessions lose their model until the next launch."
+  else
+    echo "The model server and the proxy are not running."
+  fi
+}
+
+# Downloads one model with a separate, short-lived Ollama container on the
+# LAN-filtered internet network. The model server is stopped first so only
+# one Ollama writes to the models volume, and is never itself put online.
+local_pull() {  # model
+  local model=$1 status=0
+  check_model_name "$model"
+  require_docker_26
+  require_images "$ollama_image"
+  setup_networks
+  if proxy_running || ollama_running; then
+    echo "opencode-safe: stopping the model server for the download." >&2
+    proxy_running && docker stop "$proxy_container" >/dev/null
+    ollama_running && docker stop "$ollama_container" >/dev/null
+  fi
+  trap 'docker rm --force "$download_container" >/dev/null 2>&1 || true' EXIT
+  trap 'exit 130' INT TERM
+  echo "opencode-safe: downloading $model (only the download container is online)." >&2
+  # The script runs inside the download container: start Ollama on its own
+  # loopback, pull, then print the version and digest for the record.
+  docker run --rm --name "$download_container" --cap-drop ALL \
+    --security-opt no-new-privileges --read-only \
+    --tmpfs /tmp:rw,nosuid,nodev,size=256m \
+    --memory 4g --memory-swap 4g --pids-limit 256 \
+    --network agent-safe \
+    --env OLLAMA_HOST=127.0.0.1:11434 --env OLLAMA_NO_CLOUD=1 \
+    --mount "type=volume,source=$ollama_volume,target=/root/.ollama" \
+    --entrypoint /bin/sh "$ollama_image" -c '
+      set -eu
+      ollama serve >/tmp/serve.log 2>&1 &
+      i=0
+      until ollama list >/dev/null 2>&1; do
+        i=$((i + 1)); [ "$i" -lt 60 ] || { cat /tmp/serve.log >&2; exit 1; }; sleep 1
+      done
+      ollama pull "$1"
+      echo "ollama-version $(ollama --version 2>/dev/null | tail -n 1)"
+      ollama list | awk -v m="$1" "NR > 1 && (\$1 == m || \$1 == m \":latest\") { print \"model-digest\", \$1, \$2, \$3 \$4 }"
+    ' sh "$model" | tee >(record_download) || status=$?
+  docker rm --force "$download_container" >/dev/null 2>&1 || true
+  trap - EXIT INT TERM
+  if (( status != 0 )); then
+    echo "Download of $model failed (exit $status). Check the name at https://ollama.com/library," \
+         "your internet connection and the free disk space. Nothing else was changed;" \
+         "the model server stays offline." >&2
+    exit 1
+  fi
+  echo "opencode-safe: $model is installed. The model server stays offline; start a session with opencode-safe." >&2
+}
+
+# Keeps a host-side record of downloads (model, digest, Ollama version).
+record_download() {
+  local dir=${XDG_STATE_HOME:-$HOME/.local/state}/opencode-safe line version="" stamp
+  stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  mkdir -p "$dir" 2>/dev/null || { cat >/dev/null; return 0; }
+  while IFS= read -r line; do
+    case "$line" in
+      "ollama-version "*) version=${line#ollama-version } ;;
+      "model-digest "*) printf '%s %s ollama=%s\n' "$stamp" "${line#model-digest }" "$version" >>"$dir/models.log" ;;
+    esac
+  done
+}
+
+local_models_list() {
+  require_docker_26
+  local_stack_up
+  echo "Installed local models (volume $ollama_volume; context $(container_label "$ollama_container" opencode-safe.context)):"
+  docker exec "$ollama_container" ollama list
+}
+
+local_remove() {  # model [--yes]
+  local model=$1 confirmed=${2:-} answer
+  check_model_name "$model"
+  require_docker_26
+  local_stack_up
+  installed_models
+  if ! model_installed "$model"; then
+    echo "$model is not installed." >&2; exit 1
+  fi
+  if [[ "$confirmed" != --yes ]]; then
+    if [[ ! -t 0 ]]; then
+      echo "Refusing to remove $model without confirmation; add --yes." >&2; exit 2
+    fi
+    read -r -p "Remove $model from the $ollama_volume volume? [y/N] " answer
+    [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]] || { echo "Nothing removed."; exit 1; }
+  fi
+  docker exec "$ollama_container" ollama rm "$model"
+}
+
+local_status() {
+  require_docker_26
+  if ! ollama_running; then echo "The model server ($ollama_container) is not running."; exit 1; fi
+  echo "Model server: running (context $(container_label "$ollama_container" opencode-safe.context))."
+  if proxy_running; then echo "Inference proxy: running."; else echo "Inference proxy: not running."; fi
+  echo "GPU detection from the server log:"
+  docker logs "$ollama_container" 2>&1 \
+    | grep -E 'inference compute|no compatible GPUs|amdgpu|offload|cloud disabled' | tail -n 8 || true
+  echo "Loaded models (PROCESSOR shows the GPU/CPU split):"
+  docker exec "$ollama_container" ollama ps
+}
+
+# Builds the images from this repository when --setup can find it: either
+# OPENCODE_SAFE_SRC, or the checkout this script is started from.
+local_build() {  # rebuild(0|1)
+  local rebuild=$1 src ctx server_tag
+  src=${OPENCODE_SAFE_SRC:-$(dirname -- "$(realpath -- "$0")")/..}
+  ctx=$src/docker/ollama-safe-agent
+  local need=()
+  local image_name
+  for image_name in "$ollama_image" "$proxy_image" ollama-safe; do
+    if (( rebuild )) || ! docker image inspect "$image_name" >/dev/null 2>&1; then need+=("$image_name"); fi
+  done
+  (( ${#need[@]} )) || return 0
+  if [[ ! -f "$ctx/Dockerfile.proxy" ]]; then
+    echo "Image(s) ${need[*]} must be built from the repository. Run --setup from the checkout" \
+         "(launchers/agent-safe is fine), or set OPENCODE_SAFE_SRC=/path/to/the/repository." >&2
+    exit 1
+  fi
+  server_tag=()
+  [[ -c /dev/kfd && -d /dev/dri ]] || server_tag=(--build-arg OLLAMA_TAG=0.40.23)
+  for image_name in "${need[@]}"; do
+    echo "opencode-safe: building $image_name ..." >&2
+    case "$image_name" in
+      "$ollama_image") docker build "${server_tag[@]}" -t "$image_name" -f "$ctx/Dockerfile.server" "$ctx" ;;
+      "$proxy_image") docker build -t "$image_name" -f "$ctx/Dockerfile.proxy" "$ctx" ;;
+      *) docker build -t "$image_name" "$ctx" ;;
+    esac
+  done
+}
+
+local_setup() {  # [--model M] [--rebuild]
+  local model="" rebuild=0
+  while (( $# )); do
+    case "$1" in
+      --model) [[ $# -ge 2 ]] || { local_usage; exit 2; }; model=$2; shift 2 ;;
+      --rebuild) rebuild=1; shift ;;
+      *) local_usage; exit 2 ;;
+    esac
+  done
+  [[ -n "$model" ]] || model=$(default_model)
+  check_model_name "$model"
+  require_docker_26
+  setup_networks
+  local_build "$rebuild"
+  if (( rebuild )) && { proxy_running || ollama_running; }; then
+    proxy_running && docker stop "$proxy_container" >/dev/null
+    ollama_running && docker stop "$ollama_container" >/dev/null
+  fi
+  local_stack_up
+  installed_models
+  if model_installed "$model"; then
+    echo "opencode-safe: $model is already installed; nothing to download." >&2
+  else
+    local_pull "$model"
+  fi
+  echo "Setup complete. Start a session from a project folder: cd ~/Desktop/Projects/<project> && opencode-safe"
+  if [[ "$model" != "$(default_model)" ]]; then
+    echo "To use $model by default, set OPENCODE_SAFE_MODEL=$model (or pick it with /models)."
+  fi
+}
+
+# Dispatches the management options (see is_local_command).
+local_main() {
+  case "${1:-}" in
+    --setup)  shift; local_setup "$@" ;;
+    --pull)   [[ $# == 2 ]] || { local_usage; exit 2; }; local_pull "$2" ;;
+    --models) [[ $# == 1 ]] || { local_usage; exit 2; }; local_models_list ;;
+    --remove)
+      [[ $# == 2 || ( $# == 3 && "$3" == --yes ) ]] || { local_usage; exit 2; }
+      local_remove "$2" "${3:-}" ;;
+    --status) [[ $# == 1 ]] || { local_usage; exit 2; }; local_status ;;
+    --stop)   [[ $# == 1 ]] || { local_usage; exit 2; }; local_stop ;;
+    --safe-help) local_usage ;;
+    server)   # deprecated `ollama-safe server ...` commands
+      shift
+      echo "'$name server ...' is deprecated; see '$profile --safe-help'." >&2
+      case "${1:-} $#" in
+        "start 1") require_docker_26; local_stack_up ;;
+        "stop 1") local_stop ;;
+        "status 1"|"ps 1") local_status ;;
+        "list 1") local_models_list ;;
+        "pull 2") local_pull "$2" ;;
+        *) local_usage; exit 2 ;;
+      esac ;;
+    *) local_usage; exit 2 ;;
+  esac
+}
+is_local_command() {
+  case "${1:-}" in
+    --setup|--pull|--models|--remove|--status|--stop|--safe-help|server) return 0 ;;
+  esac
+  return 1
 }
 
 # ============================================================================
@@ -560,11 +881,16 @@ main() {
   if ! docker info --format '{{json .SecurityOptions}}' | grep -q '"name=rootless"'; then
     echo "A rootless Docker engine is required." >&2; exit 1
   fi
-  # [ollama-safe ONLY] `ollama-safe server ...` manages the model server.
-  if [[ "$name" == ollama-safe && "${1:-}" == server ]]; then
-    shift
-    server_main "$@"
-    exit
+  if [[ "$profile" == opencode-safe ]]; then
+    if [[ "$name" == ollama-safe ]]; then
+      echo "ollama-safe is deprecated; use opencode-safe (same models, sessions and settings)." >&2
+    fi
+    # [opencode-safe ONLY] management options, only as the first argument;
+    # everything else is passed to OpenCode.
+    if is_local_command "${1:-}"; then
+      local_main "$@"
+      exit 0
+    fi
   fi
   run_agent "$@"
 }

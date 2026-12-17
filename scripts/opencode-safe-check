@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Read-only preflight check for ollama-safe on Debian. It changes nothing; it
+# Read-only preflight check for opencode-safe on Debian. It changes nothing; it
 # reports what is present, what is missing, and what to read next.
-#   scripts/ollama-safe-check
+#   scripts/opencode-safe-check
 set -uo pipefail
 
 ok=0 warn=0 fail=0
@@ -18,7 +18,7 @@ if [[ -r /etc/os-release ]]; then
 fi
 mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
 mem_gb=$(( mem_kb / 1024 / 1024 ))
-if (( mem_gb >= 30 )); then pass "RAM: ${mem_gb} GB"; else note "RAM: ${mem_gb} GB; the default model wants ~32 GB (or set OLLAMA_SAFE_MODEL=devstral-small-2:24b)"; fi
+if (( mem_gb >= 30 )); then pass "RAM: ${mem_gb} GB"; else note "RAM: ${mem_gb} GB; with less than 32 GB prefer the smaller qwen3:8b (opencode-safe --setup --model qwen3:8b)"; fi
 for tool in nsenter iptables realpath sha256sum git; do
   if have "$tool"; then pass "$tool found"; else bad "$tool missing (docs/ollama.md, setup step 1)"; fi
 done
@@ -54,12 +54,14 @@ else
     if (( ${free_gb:-0} >= 60 )); then
       pass "free space for images and models: ${free_gb} GB"
     else
-      note "free space under $root_dir: ${free_gb:-?} GB (images + default model need ~40 GB)"
+      note "free space under $root_dir: ${free_gb:-?} GB (images + default model need ~35 GB)"
     fi
   fi
-  for image in ollama-safe-server ollama-safe; do
-    if docker image inspect "$image" >/dev/null 2>&1; then pass "image $image built"; else bad "image $image missing (docs/ollama.md, setup step 5)"; fi
+  for image in ollama-safe-server ollama-safe-proxy ollama-safe; do
+    if docker image inspect "$image" >/dev/null 2>&1; then pass "image $image built"; else bad "image $image missing (run: opencode-safe --setup)"; fi
   done
+  if docker volume inspect ollama-safe-models >/dev/null 2>&1; then pass "models volume ollama-safe-models exists (kept and reused)"; fi
+  if docker volume inspect ollama-safe-home >/dev/null 2>&1; then pass "session volume ollama-safe-home exists (kept and reused)"; fi
 fi
 
 echo "AMD GPU"
@@ -82,7 +84,8 @@ fi
 
 echo "Launcher"
 bin=${AGENT_SAFE_BIN:-"$HOME/.local/bin"}
-if [[ -x "$bin/ollama-safe" ]]; then pass "$bin/ollama-safe installed"; else bad "$bin/ollama-safe not installed (docs/ollama.md, setup step 6)"; fi
+if [[ -x "$bin/opencode-safe" ]]; then pass "$bin/opencode-safe installed"; else bad "$bin/opencode-safe not installed (docs/ollama.md, setup step 5)"; fi
+if [[ -x "$bin/ollama-safe" ]]; then note "$bin/ollama-safe is the deprecated name; reinstall it from the same file or remove it"; fi
 projects=${PROJECTS_ROOT:-"$HOME/Desktop/Projects"}
 if [[ -d "$projects" ]]; then pass "projects root $projects exists"; else note "projects root $projects missing (mkdir -p it, or set PROJECTS_ROOT)"; fi
 
