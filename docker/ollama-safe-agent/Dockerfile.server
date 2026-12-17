@@ -1,8 +1,9 @@
-# Local model server for ollama-safe. Models are downloaded into a persistent
-# Docker volume, not into the image.
+# Local model server for opencode-safe (Ollama). Models are downloaded into a
+# persistent Docker volume, not into the image. The launcher runs it offline
+# with OLLAMA_NO_CLOUD=1; downloads use a separate short-lived container.
 #   AMD GPU (ROCm, default):
 #     docker build -t ollama-safe-server -f docker/ollama-safe-agent/Dockerfile.server docker/ollama-safe-agent
-#   No AMD GPU (CPU only): add --build-arg OLLAMA_TAG=latest
-# Pin a release for repeatable builds, e.g. --build-arg OLLAMA_TAG=<version>-rocm.
-ARG OLLAMA_TAG=rocm
+#   No AMD GPU (CPU only): add --build-arg OLLAMA_TAG=0.40.23
+# OLLAMA_TAG is pinned; OLLAMA_NO_CLOUD needs a release that documents it.
+ARG OLLAMA_TAG=0.40.23-rocm
 FROM ollama/ollama:${OLLAMA_TAG}
