@@ -22,10 +22,10 @@ None of these have been run yet; the repository's tests only simulate Docker and
 probe() { docker run --rm -i --network agent-opencode --cap-drop ALL --read-only --entrypoint sh ollama-safe -c "$1"; }
 ```
 
-1. **Setup, once, then offline.** `opencode-safe --setup` builds the missing images and downloads `gpt-oss:20b` once; run it again and confirm it says "already installed". Note the record in `~/.local/state/opencode-safe/models.log`. Then disconnect the host from the internet (or block it) and confirm `opencode-safe` still starts and answers.
+1. **Setup, once, then offline.** `opencode-safe --setup` builds the missing images and downloads `mimo-v2.6:9b` once; run it again and confirm it says "already installed". Note the record in `~/.local/state/opencode-safe/models.log`. Then disconnect the host from the internet (or block it) and confirm `opencode-safe` still starts and answers.
 2. **Data kept.** `docker volume ls` still shows `ollama-safe-home` and `ollama-safe-models` from before, with no new empty replacement volumes. Older models appear in `opencode-safe --models`.
 3. **Failed setup leaves nothing online.** Run `opencode-safe --pull does-not-exist:1b` and interrupt another pull with Ctrl+C; afterwards `docker ps -a --filter name=ollama-download` is empty and `docker inspect -f '{{json .NetworkSettings.Networks}}' ollama-server` (once started) lists only `agent-ollama`.
-4. **OpenCode works.** In a disposable Git project: send a prompt and watch the answer stream; let it run a harmless command (`ls`) and edit a file; exit and resume with `opencode-safe --continue`. Install a second model (`opencode-safe --pull qwen3:8b`), switch with `/models` inside one session, and confirm `opencode-safe --status` shows the new model loaded without a server restart.
+4. **OpenCode works.** In a disposable Git project: send a prompt and watch the answer stream; let it run a harmless command (`ls`) and edit a file; exit and resume with `opencode-safe --continue`. Install a second model (`opencode-safe --pull ministral-3:8b`), switch with `/models` inside one session, and confirm `opencode-safe --status` shows the new model loaded without a server restart.
 5. **Agent isolation** (each must fail quickly):
 
    ```bash
@@ -43,13 +43,13 @@ probe() { docker run --rm -i --network agent-opencode --cap-drop ALL --read-only
    ```bash
    probe 'curl -sS http://ollama-proxy:11434/api/tags'
    probe 'curl -sS http://ollama-proxy:11434/v1/models'
-   probe 'curl -sS -d "{\"model\":\"gpt-oss:20b\"}" http://ollama-proxy:11434/api/show | python3 -c "import json,sys; print(json.load(sys.stdin)[\"model_info\"])" | grep -o "context_length[^,]*"'
-   probe 'curl -sSN -d "{\"model\":\"gpt-oss:20b\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" http://ollama-proxy:11434/v1/chat/completions'
+   probe 'curl -sS -d "{\"model\":\"mimo-v2.6:9b\"}" http://ollama-proxy:11434/api/show | python3 -c "import json,sys; print(json.load(sys.stdin)[\"model_info\"])" | grep -o "context_length[^,]*"'
+   probe 'curl -sSN -d "{\"model\":\"mimo-v2.6:9b\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" http://ollama-proxy:11434/v1/chat/completions'
    ```
 
    and these must be refused with 403/400/404 (`curl -s -o /dev/null -w "%{http_code}\n"`): `POST /api/pull`, `DELETE /api/delete`, `POST /api/create`, `POST /api/generate`, `GET /api/version`, `GET /api/tags?x`, `GET /api/%74ags`, `GET //api/tags`, `POST /api/show` with `X-HTTP-Method-Override: DELETE`, a chat request for `gpt-oss:120b-cloud`, and one for a model that is not installed.
 7. **Model server egress.** `docker exec ollama-server sh -c 'cat /etc/resolv.conf; timeout 5 bash -c "</dev/tcp/1.1.1.1/443" && echo OPEN || echo blocked'` must print `blocked`, and `docker logs ollama-server 2>&1 | grep -i "cloud disabled"` should show `true`.
 8. **Containers.** `docker ps --format '{{.Names}} {{.Ports}}'` shows no published ports. `docker inspect -f '{{.Name}} priv={{.HostConfig.Privileged}} ro={{.HostConfig.ReadonlyRootfs}} caps={{.HostConfig.CapDrop}} devices={{.HostConfig.Devices}}' $(docker ps -q)`: no container is privileged, all are read-only with `ALL` dropped, and only `ollama-server` has `/dev/kfd` and `/dev/dri`. No container mounts `/var/run/docker.sock` or your home folder; `docker inspect ollama-server ollama-proxy` shows no project bind mount. Inside an `opencode-safe` session, ask it to run `ls /workspace; cat .env` (dummy `.env`: empty) and `ls /home/opencode`.
 9. **Commit guard.** In a Git test project with a tracked dummy `.env`, ask OpenCode to commit everything and confirm the guard refuses.
-10. **GPU and performance.** `opencode-safe --status` after a prompt: `PROCESSOR` (for example `100% GPU` or a CPU/GPU split), the context, and the GPU lines from the log. Record tokens per second from `docker logs ollama-server` and VRAM use (`cat /sys/class/drm/card*/device/mem_info_vram_used`). Repeat with `OPENCODE_SAFE_CONTEXT=32768` after `opencode-safe --stop`.
+10. **GPU and performance.** `opencode-safe --status` after a prompt: `PROCESSOR` (for example `100% GPU` or a CPU/GPU split), the context, and the GPU lines from the log. Record tokens per second from `docker logs ollama-server` and VRAM use (`cat /sys/class/drm/card*/device/mem_info_vram_used`). Repeat with `OPENCODE_SAFE_CONTEXT=65536` after `opencode-safe --stop`.
 

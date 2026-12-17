@@ -42,7 +42,7 @@ The images disable Claude Code's auto-updater because the container filesystem i
 - `Missing image(s)` or `No local models are installed`: run `opencode-safe --setup` (from the repository, or with `OPENCODE_SAFE_SRC` set). An ordinary launch never downloads.
 - `started by an older launcher (without the cloud lock)`: a model server from the old `ollama-safe` is still running. Run `opencode-safe --stop` and start again.
 - `opencode-safe --status` shows CPU only, or "no compatible GPUs": check that `/dev/kfd` and `/dev/dri/renderD*` are accessible to **your user** without group membership (see the GPU permissions section of the [opencode-safe guide](ollama.md)), and that the Ollama image's ROCm build supports your card. The server falls back to the CPU automatically when the GPU devices are missing.
-- The model is slow and `PROCESSOR` in `--status` shows CPU: lower `OPENCODE_SAFE_CONTEXT`, run `opencode-safe --stop`, and start again; or use `qwen3:8b`.
+- The model is slow and `PROCESSOR` in `--status` shows CPU: lower `OPENCODE_SAFE_CONTEXT`, run `opencode-safe --stop`, and start again; or use a smaller model.
 - `opencode-safe needs Docker Engine 26 or newer`: older engines forward outside DNS lookups for containers on private networks, so the launcher refuses them. Upgrade Docker.
 - A model is missing from `/models`: download it on the host with `opencode-safe --pull MODEL`. The agent cannot download models and has no internet.
 - The proxy refuses a request (`… is not allowed`): `docker logs ollama-proxy` shows each refused method and path. Do not widen the allowlist without understanding why OpenCode needs the endpoint.

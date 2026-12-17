@@ -178,7 +178,7 @@ See the [VM mode guide](docs/vm.md) for building the VM images, disk space, KVM 
 
 ## opencode-safe: offline local agent on your GPU
 
-When Anthropic or OpenAI is unavailable, `opencode-safe` gives you an autonomous coding agent backed by open models running on your own GPU, for example a 16 GB AMD card through ROCm. It needs no account. The agent is [OpenCode](https://opencode.ai), an open-source agent similar to Claude Code, locked to a policy the project cannot change. The default model is `gpt-oss:20b`; `/models` inside OpenCode switches to any other model you have downloaded.
+When Anthropic or OpenAI is unavailable, `opencode-safe` gives you an autonomous coding agent backed by open models running on your own GPU, for example a 16 GB AMD card through ROCm. It needs no account. The agent is [OpenCode](https://opencode.ai), an open-source agent similar to Claude Code, locked to a policy the project cannot change. The default model is `mimo-v2.6:9b`; `/models` inside OpenCode switches to any other model you have downloaded.
 
 **Nothing leaves your machine at runtime.** The agent and the model server have no internet, LAN or host access. The agent reaches only an inference proxy that forwards a short allowlist of Ollama endpoints for locally installed models. Downloads happen only when you run `opencode-safe --setup` or `--pull`, in a separate short-lived container the agent never joins.
 

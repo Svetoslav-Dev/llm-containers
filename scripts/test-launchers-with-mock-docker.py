@@ -37,8 +37,8 @@ case "$1 $2" in
       *Running*ollama-server) printf '%s\\n' "${MOCK_OLLAMA_RUNNING:-true}" ;;
       *Running*ollama-proxy) printf '%s\\n' "${MOCK_PROXY_RUNNING:-true}" ;;
       *opencode-safe.stack*) printf '%s\\n' "${MOCK_STACK-2}" ;;
-      *opencode-safe.context*ollama-server) printf '%s\\n' "${MOCK_SERVER_CONTEXT-8192}" ;;
-      *opencode-safe.context*ollama-proxy) printf '%s\\n' "${MOCK_PROXY_CONTEXT-8192}" ;;
+      *opencode-safe.context*ollama-server) printf '%s\\n' "${MOCK_SERVER_CONTEXT-32768}" ;;
+      *opencode-safe.context*ollama-proxy) printf '%s\\n' "${MOCK_PROXY_CONTEXT-32768}" ;;
       *) printf '%s\\n' false ;;
     esac ;;
   "image inspect") [ -e "$MOCK_LOG.stopped.built-$3" ] && exit 0
@@ -47,7 +47,7 @@ case "$1 $2" in
   "exec ollama-server")
     if [ "$3 $4" = "ollama list" ]; then
       echo "NAME ID SIZE MODIFIED"
-      for m in ${MOCK_MODELS-gpt-oss:20b qwen3:8b}; do echo "$m f38aa0c53da5 14 GB 2 days ago"; done
+      for m in ${MOCK_MODELS-mimo-v2.6:9b qwen3:8b}; do echo "$m f38aa0c53da5 14 GB 2 days ago"; done
     else printf '%s\\n' "$@"; fi ;;
   "network create") echo create >>"$MOCK_LOG" ;;
   "run --rm")
@@ -254,7 +254,7 @@ esac
         nets = [lines[i + 1] for i, line in enumerate(lines) if line == "--network"]
         assert nets == ["agent-opencode"], ("agent is offline, proxy network only", nets)
         for value in ("ollama-safe", "type=volume,source=ollama-safe-home,target=/home/opencode",
-                      "OPENCODE_MODEL=ollama/gpt-oss:20b",
+                      "OPENCODE_MODEL=ollama/mimo-v2.6:9b",
                       "GIT_CONFIG_KEY_2=core.hooksPath", "GIT_CONFIG_VALUE_2=/etc/agent-safe/hooks",
                       "--read-only", "--cap-drop", "no-new-privileges", "--pids-limit"):
             assert value in lines, (local_name, value)
@@ -281,9 +281,9 @@ esac
     nets = [server_run[i + 1] for i, line in enumerate(server_run) if line == "--network"]
     assert nets == ["agent-ollama"], ("server is offline", nets)
     for value in ("--detach", "ollama-server", "ollama-safe-server", "--read-only", "--cap-drop",
-                  "OLLAMA_HOST=0.0.0.0:11434", "OLLAMA_CONTEXT_LENGTH=8192", "OLLAMA_NO_CLOUD=1",
+                  "OLLAMA_HOST=0.0.0.0:11434", "OLLAMA_CONTEXT_LENGTH=32768", "OLLAMA_NO_CLOUD=1",
                   "OLLAMA_MAX_LOADED_MODELS=1", "OLLAMA_FLASH_ATTENTION=1", "OLLAMA_KV_CACHE_TYPE=q8_0",
-                  "opencode-safe.context=8192", "opencode-safe.stack=2",
+                  "opencode-safe.context=32768", "opencode-safe.stack=2",
                   "type=volume,source=ollama-safe-models,target=/root/.ollama"):
         assert value in server_run, ("server", value)
     has_gpu = os.path.exists("/dev/kfd") and os.path.isdir("/dev/dri")
@@ -293,7 +293,7 @@ esac
     nets = [proxy_run[i + 1] for i, line in enumerate(proxy_run) if line == "--network"]
     assert nets == ["agent-ollama", "agent-opencode"], ("proxy bridges the two private networks", nets)
     for value in ("ollama-proxy", "ollama-safe-proxy", "--read-only", "--cap-drop", "65534:65534",
-                  "PROXY_CONTEXT_LENGTH=8192", "PROXY_UPSTREAM_HOST=ollama-server", "net.ipv4.ip_forward=0"):
+                  "PROXY_CONTEXT_LENGTH=32768", "PROXY_UPSTREAM_HOST=ollama-server", "net.ipv4.ip_forward=0"):
         assert value in proxy_run, ("proxy", value)
     for container in (server_run, proxy_run):
         assert "--publish" not in container and "--privileged" not in container
@@ -311,7 +311,7 @@ esac
     reset_calls()
     out = launch(project, {"MOCK_PROXY_CONTEXT": "4096"}, "opencode-safe")
     assert "stop ollama-proxy" in calls(), "stale proxy replaced"
-    assert "PROXY_CONTEXT_LENGTH=8192" in recorded_runs()[0]
+    assert "PROXY_CONTEXT_LENGTH=32768" in recorded_runs()[0]
     for bad in ("lots", "100", "999999999", "8192;id"):
         assert launch(project, {"OPENCODE_SAFE_CONTEXT": bad}, "opencode-safe").returncode != 0, bad
     # A server from the old launcher (no cloud lock) is refused, not reused.
@@ -330,7 +330,7 @@ esac
     out = launch(project, {"OLLAMA_SAFE_MODEL": "qwen3:8b"}, "ollama-safe")
     assert "OPENCODE_MODEL=ollama/qwen3:8b" in out.stdout.splitlines()
     out = launch(project, {"MOCK_MODELS": "qwen3:8b"}, "opencode-safe")
-    assert out.returncode == 0 and "--pull gpt-oss:20b" in out.stderr
+    assert out.returncode == 0 and "--pull mimo-v2.6:9b" in out.stderr
     for bad in ("x; rm -rf /", "gpt-oss:120b-cloud", "glm-4.6:cloud", "-x", "a b", ""):
         if bad:
             assert launch(project, {"OPENCODE_SAFE_MODEL": bad}, "opencode-safe").returncode != 0, bad
@@ -418,10 +418,10 @@ esac
     assert result.returncode == 0 and "already installed" in result.stderr, result.stderr
     assert not any("ollama-download" in c for c in calls())
     reset_calls()
-    result = manage("--setup", extra={"MOCK_MODELS": "", "MOCK_PULLED": "gpt-oss:20b"})
+    result = manage("--setup", extra={"MOCK_MODELS": "", "MOCK_PULLED": "mimo-v2.6:9b"})
     assert result.returncode == 0, result.stderr
     downloads = [r for r in recorded_runs() if "ollama-download" in r]
-    assert len(downloads) == 1 and downloads[0][-1] == "gpt-oss:20b", downloads
+    assert len(downloads) == 1 and downloads[0][-1] == "mimo-v2.6:9b", downloads
     reset_calls()
     result = manage("--setup", "--model", "qwen3:8b", extra={"MOCK_MODELS": "", "MOCK_PULLED": "qwen3:8b"})
     downloads = [r for r in recorded_runs() if "ollama-download" in r]
@@ -439,7 +439,7 @@ esac
     assert len(builds) == 1 and "Dockerfile.proxy" in builds[0] and "-t ollama-safe-proxy" in builds[0], builds
     # --models, --status, --stop, --remove.
     result = manage("--models")
-    assert result.returncode == 0 and "gpt-oss:20b" in result.stdout and "context 8192" in result.stdout
+    assert result.returncode == 0 and "mimo-v2.6:9b" in result.stdout and "context 32768" in result.stdout
     result = manage("--status")
     assert result.returncode == 0 and "ollama-server" in result.stdout
     assert manage("--status", extra={"MOCK_OLLAMA_RUNNING": "false"}).returncode != 0

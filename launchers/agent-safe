@@ -495,7 +495,7 @@ proxy_container=ollama-proxy
 proxy_image=ollama-safe-proxy
 download_container=ollama-download
 stack_version=2                       # label: started by this launcher version
-default_model_name=gpt-oss:20b        # a ~14 GB reasoning model with tool calling
+default_model_name=mimo-v2.6:9b       # ~7 GB coding/agent model with tool calling
 model_pattern='^[A-Za-z0-9][A-Za-z0-9._/-]*(:[A-Za-z0-9._-]+)?$'
 
 local_usage() {
@@ -545,9 +545,9 @@ default_model() {
   printf '%s\n' "$model"
 }
 context_length() {
-  local context=${OPENCODE_SAFE_CONTEXT:-${OLLAMA_SAFE_CONTEXT:-8192}}
+  local context=${OPENCODE_SAFE_CONTEXT:-${OLLAMA_SAFE_CONTEXT:-32768}}
   if [[ ! "$context" =~ ^[1-9][0-9]{3,6}$ ]] || (( context < 2048 || context > 262144 )); then
-    echo "OPENCODE_SAFE_CONTEXT must be a token count from 2048 to 262144, e.g. 8192." >&2; exit 1
+    echo "OPENCODE_SAFE_CONTEXT must be a token count from 2048 to 262144, e.g. 32768." >&2; exit 1
   fi
   printf '%s\n' "$context"
 }

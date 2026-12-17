@@ -18,7 +18,7 @@ if [[ -r /etc/os-release ]]; then
 fi
 mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
 mem_gb=$(( mem_kb / 1024 / 1024 ))
-if (( mem_gb >= 30 )); then pass "RAM: ${mem_gb} GB"; else note "RAM: ${mem_gb} GB; with less than 32 GB prefer the smaller qwen3:8b (opencode-safe --setup --model qwen3:8b)"; fi
+if (( mem_gb >= 30 )); then pass "RAM: ${mem_gb} GB"; else note "RAM: ${mem_gb} GB; the default 9B model is fine; avoid models larger than your GPU"; fi
 for tool in nsenter iptables realpath sha256sum git; do
   if have "$tool"; then pass "$tool found"; else bad "$tool missing (docs/ollama.md, setup step 1)"; fi
 done
@@ -54,7 +54,7 @@ else
     if (( ${free_gb:-0} >= 60 )); then
       pass "free space for images and models: ${free_gb} GB"
     else
-      note "free space under $root_dir: ${free_gb:-?} GB (images + default model need ~35 GB)"
+      note "free space under $root_dir: ${free_gb:-?} GB (images + default model need ~25 GB)"
     fi
   fi
   for image in ollama-safe-server ollama-safe-proxy ollama-safe; do

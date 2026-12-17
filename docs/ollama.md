@@ -49,8 +49,8 @@ It uses the same sandbox as `claude-safe` and `chatgpt-safe` (only the current p
 ## Commands at a glance
 
 ```bash
-opencode-safe --setup                     # once: build missing images, download gpt-oss:20b
-opencode-safe --setup --model qwen3:8b    # the same with the smaller model instead
+opencode-safe --setup                     # once: build missing images, download mimo-v2.6:9b
+opencode-safe --setup --model gemma4:12b  # the same with another model instead
 
 cd ~/Desktop/Projects/myapp
 opencode-safe                             # interactive OpenCode session (offline)
@@ -67,7 +67,7 @@ opencode-safe --safe-help                 # this list
 
 Management options are recognized only as the **first** argument; everything else, including `--help` and `--model`, is passed to OpenCode. An ordinary launch never downloads anything: if setup is missing it stops and tells you to run `opencode-safe --setup`. It starts the model server and proxy if they are not running.
 
-Inside OpenCode, `/models` lists every downloaded model with the completion capability and switches the current session to it. Ollama loads the new model on demand; nothing restarts. New sessions start with the default model (`gpt-oss:20b`, or `OPENCODE_SAFE_MODEL`) when it is installed, otherwise OpenCode picks an installed one. A session keeps the model you selected for it.
+Inside OpenCode, `/models` lists every downloaded model with the completion capability and switches the current session to it. Ollama loads the new model on demand; nothing restarts. New sessions start with the default model (`mimo-v2.6:9b`, or `OPENCODE_SAFE_MODEL`) when it is installed, otherwise OpenCode picks an installed one. A session keeps the model you selected for it.
 
 ## Setup on Debian
 
@@ -190,7 +190,7 @@ cd ~/dev-sandbox-configs
 OPENCODE_SAFE_SRC="$PWD" opencode-safe --setup
 ```
 
-This builds the three images that are missing (`ollama-safe-server` with ROCm, or the CPU build when no GPU is found; `ollama-safe-proxy`; `ollama-safe`), creates the networks, starts the model server offline, and downloads `gpt-oss:20b` (about 14 GB) **once**. Running `--setup` again skips the download when the model is installed. It records the model ID and Ollama version in `~/.local/state/opencode-safe/models.log`. The images and the default model need about 35 GB of disk.
+This builds the three images that are missing (`ollama-safe-server` with ROCm, or the CPU build when no GPU is found; `ollama-safe-proxy`; `ollama-safe`), creates the networks, starts the model server offline, and downloads `mimo-v2.6:9b` (about 7 GB) **once**. Running `--setup` again skips the download when the model is installed. It records the model ID and Ollama version in `~/.local/state/opencode-safe/models.log`. The images and the default model need about 25 GB of disk.
 
 Then run `scripts/opencode-safe-check`. It should report no failures.
 
@@ -258,12 +258,12 @@ OpenCode works like Claude Code: it reads the project, edits files, runs command
 
 ### Settings
 
-Set these in front of the command, for example `OPENCODE_SAFE_MODEL=qwen3:8b opencode-safe`. The old `OLLAMA_SAFE_*` names still work.
+Set these in front of the command, for example `OPENCODE_SAFE_MODEL=ministral-3:8b opencode-safe`. The old `OLLAMA_SAFE_*` names still work.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `OPENCODE_SAFE_MODEL` | `gpt-oss:20b` | Default model for new sessions, and the model `--setup` downloads |
-| `OPENCODE_SAFE_CONTEXT` | `8192` | Context window in tokens (2048–262144). Applied when the model server starts; the proxy reports the same value to OpenCode. Run `opencode-safe --stop` to change it |
+| `OPENCODE_SAFE_MODEL` | `mimo-v2.6:9b` | Default model for new sessions, and the model `--setup` downloads |
+| `OPENCODE_SAFE_CONTEXT` | `32768` | Context window in tokens (2048–262144). Applied when the model server starts; the proxy reports the same value to OpenCode. Run `opencode-safe --stop` to change it |
 | `OPENCODE_SAFE_SERVER_MEMORY` | `24g` | RAM limit of the model server. Holds the part of the model that does not fit on the GPU |
 | `OPENCODE_SAFE_GIT_NAME`, `OPENCODE_SAFE_GIT_EMAIL` | your host Git identity, else `opencode-safe <opencode-safe@localhost>` | Author of the agent's commits |
 | `OPENCODE_SAFE_SRC` | the checkout the launcher runs from | Where `--setup` finds the Dockerfiles |
@@ -272,18 +272,20 @@ The shared settings `AGENT_SAFE_SHOW`, `AGENT_SAFE_VM` and `AGENT_SAFE_KVM` work
 
 ## Models and performance
 
-| Model | Download | Context (model max) | Why |
-| --- | --- | --- | --- |
-| **`gpt-oss:20b`** (default) | 14 GB | 128K | OpenAI's open-weight reasoning model with tool calling; the starting point to evaluate for coding agents on a 16 GB GPU |
-| `qwen3:8b` | 5.2 GB | 40K | Smaller fallback: fits on the GPU with room for a longer context; try it when VRAM is tight or tool calls are unreliable |
-| `qwen3:14b` | 9.3 GB | 40K | Between the two |
+| Model | Params | Download | Context (model max) | Notes |
+| --- | --- | --- | --- | --- |
+| **`mimo-v2.6:9b`** (default) | 9B | 6.6–8.7 GB | 256K | Xiaomi's code and agent model, fine-tuned from Qwen3.5-9B. Vendor-reported SWE-bench Verified 61.1, Terminal-Bench 2.1 37.1. Fits fully on a 16 GB GPU |
+| `qwen3.5:9b` | 9B | 6.6–7.6 GB | 256K | MiMo's base model (SWE-bench Verified 60.0, Terminal-Bench 2.1 27.0, as reported by Xiaomi) |
+| `gemma4:12b` | 12B | 7.7–8 GB | 256K | Google; tools and reasoning. A non-Chinese alternative; no agent-coding scores published |
+| `ministral-3:8b` / `ministral-3:14b` | 8B / 14B | 6.0 / 9.1 GB | 256K | Mistral (France); general edge model, LiveCodeBench 61.6 / 64.6, no agent-coding scores published |
+| `gpt-oss:20b` | 21B | 14 GB | 128K | OpenAI's reasoning model with tool calling; may not fit fully on 16 GB with a long context |
 
-Sizes and capabilities are from the [Ollama library](https://ollama.com/library) (checked December 2026); `--setup` downloads only one model. **Full GPU offload of `gpt-oss:20b` is not promised:** its 14 GB of weights plus the KV cache, runtime buffers and whatever your desktop already uses can exceed 16 GB of VRAM, in which case Ollama runs part of the model on the CPU and it gets slower. Check with `opencode-safe --status` (the `PROCESSOR` column, for example `100% GPU` or `23%/77% CPU/GPU`).
+Sizes, capabilities and scores are from the [Ollama library](https://ollama.com/library) and the vendors' Hugging Face model cards (checked December 2026); none has been measured with OpenCode on this setup. `--setup` downloads only the default model; pull others with `opencode-safe --pull` and switch with `/models`. Check how much of a model runs on the GPU with `opencode-safe --status` (the `PROCESSOR` column, for example `100% GPU` or `23%/77% CPU/GPU`).
 
-**Context length.** The default of 8192 tokens keeps VRAM use low. It is short for a coding agent: OpenCode's instructions and tool definitions take a sizeable part of it, and analysing a repository needs much more (Ollama recommends 64K or more for OpenCode). Raise it once you have measured what fits, for example:
+**Context length.** The default of 32768 tokens fits comfortably on a 16 GB GPU with a 9B model. A coding agent needs a long context: OpenCode's instructions and tool definitions take a sizeable part of it, and analysing a repository needs more (Ollama recommends 64K or more for OpenCode). Larger models may need a shorter one. To change it:
 
 ```bash
-echo 'export OPENCODE_SAFE_CONTEXT=32768' >> ~/.bashrc && source ~/.bashrc
+echo 'export OPENCODE_SAFE_CONTEXT=65536' >> ~/.bashrc && source ~/.bashrc
 opencode-safe --stop
 opencode-safe --models      # starts the server with the new context
 opencode-safe exec "summarize this repository"
@@ -294,7 +296,7 @@ Keep the setting in your shell profile: a running server keeps its context, and 
 
 The server sets `OLLAMA_CONTEXT_LENGTH`, uses flash attention and an 8-bit KV cache, and the proxy rewrites the context length that `/api/show` reports, so OpenCode compacts the conversation before Ollama would silently truncate it. Record your measurements (model, context, `PROCESSOR`, tokens per second) in the validation checklist; nothing here has been benchmarked yet.
 
-**Errors you may see:** a model that is not installed (`not installed locally; install it on the host with: opencode-safe --pull …`), a cloud model (`is not a local model`), insufficient memory (Ollama's `model requires more system memory`: lower the context, raise `OPENCODE_SAFE_SERVER_MEMORY` or use `qwen3:8b`), and CPU fallback (the launcher says "running on the CPU" at start, and `--status` shows `100% CPU`). A cloud model is never substituted.
+**Errors you may see:** a model that is not installed (`not installed locally; install it on the host with: opencode-safe --pull …`), a cloud model (`is not a local model`), insufficient memory (Ollama's `model requires more system memory`: lower the context, raise `OPENCODE_SAFE_SERVER_MEMORY` or use a smaller model), and CPU fallback (the launcher says "running on the CPU" at start, and `--status` shows `100% CPU`). A cloud model is never substituted.
 
 ## Upgrading
 
@@ -315,7 +317,7 @@ The server sets `OLLAMA_CONTEXT_LENGTH`, uses flash attention and an 8-bit KV ca
 - **Build the proxy image:** run `opencode-safe --setup` (it builds only what is missing). Rebuild the agent and server images too, to get the pinned OpenCode 2.6.1 and Ollama 0.40.23: `--setup --rebuild`.
 - **No internet in the agent any more:** the old `ollama-safe` agent had LAN-filtered internet access. `opencode-safe` has none.
 - **Commands:** `ollama-safe server start|stop|status|ps|list|pull` still work and map to the new options; `server run` is gone.
-- **Default model:** now `gpt-oss:20b` (was `qwen3.6:35b`). Existing models stay installed and appear in `/models`; set `OPENCODE_SAFE_MODEL=qwen3.6:35b` to keep the old default. Default context is now 8192 (was 32768).
+- **Default model:** now `mimo-v2.6:9b` (was `qwen3.6:35b`). Existing models stay installed and appear in `/models`; set `OPENCODE_SAFE_MODEL=qwen3.6:35b` to keep the old default. Default context stays 32768.
 
 ## If something fails
 
@@ -329,7 +331,7 @@ Run `scripts/opencode-safe-check` first. Common problems:
 | `Missing image(s)` or `No local models are installed` | Run `opencode-safe --setup` |
 | `started by an older launcher` | Run `opencode-safe --stop`, then start again |
 | `--status` shows no ROCm device, or "no compatible GPUs" | Firmware, kernel or GPU permissions (step 3), or the card is not yet supported by Ollama's ROCm build |
-| The model is slow and `PROCESSOR` shows CPU | Lower `OPENCODE_SAFE_CONTEXT`, or use `qwen3:8b` |
+| The model is slow and `PROCESSOR` shows CPU | Lower `OPENCODE_SAFE_CONTEXT`, or use a smaller model |
 | `/models` is empty or lacks a model | Download it with `opencode-safe --pull`; embedding-only and cloud models are not listed |
 | OpenCode reports `… is not allowed` from the proxy | OpenCode used an endpoint outside the allowlist (for example after an upgrade). See `docker logs ollama-proxy`; extend the allowlist only after reviewing why |
 | Download fails | Check the name on [ollama.com/library](https://ollama.com/library), your connection and free disk space. The model server stays offline either way |
