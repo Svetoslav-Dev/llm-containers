@@ -23,7 +23,7 @@ The launcher runs only from a subdirectory of the projects root: `~/Desktop/Proj
 
 ## Unknown launcher name
 
-The launchers share one script, `launchers/agent-safe`, and choose the image from the name they were started with. Install it as `chatgpt-safe`, `claude-safe` or `ollama-safe`; a copy under any other name, including `agent-safe`, refuses to start.
+The launchers share one script, `launchers/agent-safe`, and choose the image from the name they were started with. Install it as `chatgpt-safe`, `claude-safe` or `opencode-safe` (or the deprecated `ollama-safe`); a copy under any other name, including `agent-safe`, refuses to start.
 
 ## Claude Code is out of date
 
@@ -37,13 +37,15 @@ The images disable Claude Code's auto-updater because the container filesystem i
 - The app fails because `.env` is empty: the launcher printed which paths it hid. Expose one for a session with `AGENT_SAFE_SHOW=.env`, or better, give the project a development-only `.env` without real credentials and keep the real one elsewhere.
 - Can't open the dev server from the browser: start with `AGENT_SAFE_PORTS=8000` and make the server listen on `0.0.0.0` inside the container.
 
-## ollama-safe
+## opencode-safe
 
-- `The local model server is not running`: run `ollama-safe server start`.
-- `ollama-safe server status` shows CPU only, or "no compatible GPUs": check that `/dev/kfd` and `/dev/dri/renderD*` are accessible to **your user** without group membership (see the GPU permissions section of the [ollama-safe guide](ollama.md)), and that the Ollama image's ROCm build supports your card. The server falls back to the CPU automatically when the GPU devices are missing.
-- The model is slow and VRAM is full: lower `OLLAMA_SAFE_CONTEXT` (for example `16384`) or choose a smaller model.
-- `ollama-safe needs Docker Engine 26 or newer`: older engines forward outside DNS lookups for containers on internal networks only (the model server), so the launcher refuses them. Upgrade Docker.
-- The agent can't download a missing model: the server is offline except during `ollama-safe server pull`, so pull it first.
+- `Missing image(s)` or `No local models are installed`: run `opencode-safe --setup` (from the repository, or with `OPENCODE_SAFE_SRC` set). An ordinary launch never downloads.
+- `started by an older launcher (without the cloud lock)`: a model server from the old `ollama-safe` is still running. Run `opencode-safe --stop` and start again.
+- `opencode-safe --status` shows CPU only, or "no compatible GPUs": check that `/dev/kfd` and `/dev/dri/renderD*` are accessible to **your user** without group membership (see the GPU permissions section of the [opencode-safe guide](ollama.md)), and that the Ollama image's ROCm build supports your card. The server falls back to the CPU automatically when the GPU devices are missing.
+- The model is slow and `PROCESSOR` in `--status` shows CPU: lower `OPENCODE_SAFE_CONTEXT`, run `opencode-safe --stop`, and start again; or use `qwen3:8b`.
+- `opencode-safe needs Docker Engine 26 or newer`: older engines forward outside DNS lookups for containers on private networks, so the launcher refuses them. Upgrade Docker.
+- A model is missing from `/models`: download it on the host with `opencode-safe --pull MODEL`. The agent cannot download models and has no internet.
+- The proxy refuses a request (`… is not allowed`): `docker logs ollama-proxy` shows each refused method and path. Do not widen the allowlist without understanding why OpenCode needs the endpoint.
 - `Cannot connect to the Docker daemon` after logging out or rebooting: enable lingering (`sudo loginctl enable-linger $USER`) so rootless `dockerd` keeps running without a login session.
 
 ## VM mode

@@ -1,52 +1,77 @@
-# ollama-safe: a local coding agent on your GPU
+# opencode-safe: an offline coding agent on your GPU
 
-`ollama-safe` runs [OpenCode](https://opencode.ai), an open-source coding agent similar to Claude Code, against models running **on your own GPU** through Ollama. It needs no account, sends your prompts and code to no AI vendor, and keeps working when the Anthropic and OpenAI services are down.
+`opencode-safe` runs [OpenCode](https://opencode.ai), an open-source coding agent similar to Claude Code, against models running **on your own GPU** through Ollama. It needs no account, sends your prompts and code to no AI vendor, and keeps working when the Anthropic and OpenAI services are down. At runtime neither the agent nor the model server has internet access.
 
-It uses the same sandbox as `claude-safe` and `chatgpt-safe`: only the current project folder, a read-only image, dropped capabilities, hidden secret files, internet without your LAN, and optional [VM mode](vm.md).
+It uses the same sandbox as `claude-safe` and `chatgpt-safe` (only the current project folder, a read-only image, dropped capabilities, hidden secret files, optional [VM mode](vm.md)), but with **no network access except to the inference proxy**.
+
+`ollama-safe` is the old name of this command. It still works, prints a deprecation note, and uses the same images, models, sessions and settings.
 
 ## How it works
 
-`ollama-safe` uses two containers:
-
 ```text
- $ ollama-safe                                          $ ollama-safe server start
-         │                                                          │
-         v                                                          v
- ┌ agent: ollama-safe ─────────────┐               ┌ model server: ollama-server ────┐
- │ OpenCode                        │  agent-ollama │ Ollama + ROCm                   │
- │ /workspace/<folder-name> only   │──────────────>│ GPU devices, models volume      │
- │ no GPU, no login                │   (private)   │ no ports, no internet           │
- └────────────────┬────────────────┘               └────────────────┬────────────────┘
-                  │ agent-safe network                              │ only during `server pull`
-                  v                                                 v
-        internet yes, your LAN no                registry.ollama.ai yes, your LAN no
+ Host launcher (trusted; management only on the host)
+   opencode-safe --setup / --pull / --remove / --models / --status / --stop
+      │
+      ├── agent container (OpenCode)              project folder + ollama-safe-home volume
+      │        │                                  no GPU, no login, no internet
+      │        │ agent-opencode (private network: no internet, LAN, host, Tailscale)
+      │        v
+      ├── ollama-proxy (inference proxy)          exact allowlist, local models only
+      │        │                                  no ports, runs as nobody
+      │        │ agent-ollama (private network)
+      │        v
+      ├── ollama-server (Ollama)                  ollama-safe-models volume + AMD GPU
+      │                                           OLLAMA_NO_CLOUD=1, no ports
+      │
+      └── ollama-download (only during --setup / --pull)
+               same models volume, model server stopped meanwhile
+               agent-safe network: internet yes, LAN no; the agent never joins it
 ```
 
-- **The agent** (`ollama-safe` image) is where OpenCode runs and edits your project. It has the same internet access as the other agents, so it can install packages and clone repositories. It never gets the GPU.
-- **The model server** (`ollama-safe-server` image) runs the model on your GPU. It publishes no ports, only `ollama-safe` agents can reach it, and it is offline except while you run `ollama-safe server pull`. It keeps running between sessions so the model stays loaded.
-- **OpenCode's settings are locked.** They live in `/etc/opencode/opencode.json` inside the read-only image, which project files cannot override. Updates and session sharing are off, web search and web fetch are denied, and access outside the project directory is denied. Editing files and running commands is allowed: the container is the security boundary.
-- **No credentials are stored.** The `ollama-safe-home` volume holds only OpenCode's settings and session history.
+- **The agent** (image `ollama-safe`) runs OpenCode in `/workspace/<folder-name>`. Its only network is `agent-opencode`, where the only service is the proxy. It cannot reach the model server directly, the internet, your LAN, Tailscale, the host or Docker's gateway. It never gets the GPU.
+- **The inference proxy** (image `ollama-safe-proxy`, container `ollama-proxy`) is a small Python program using only the standard library ([`docker/ollama-safe-agent/proxy/inference-proxy.py`](../docker/ollama-safe-agent/proxy/inference-proxy.py)). It is the only container on both private networks, it runs as `nobody` with a read-only filesystem and IP forwarding off, and it forwards only these requests:
 
-**What this does not protect against:** the agent can reach the internet, so a misbehaving model, or a prompt injection hidden in a project file, could still send data out with a command such as `curl`. That is the same risk as with the other two agents. The difference is that `ollama-safe` sends nothing to a vendor by design.
+  | Method | Path | Why OpenCode 2.6.1 needs it |
+  | --- | --- | --- |
+  | `GET` | `/api/tags` | Model discovery (cloud and remote models are removed from the list) |
+  | `POST` | `/api/show` | Capabilities (completion, tools) and context length (rewritten to the server's real context) |
+  | `GET` | `/v1/models` | OpenAI-compatible discovery (filtered to local models) |
+  | `POST` | `/v1/chat/completions` | Inference, streamed through |
+
+  Everything else is refused before it reaches Ollama: model pull, push, create, copy and delete, `/api/chat`, `/api/generate`, other methods, query strings, percent-encoded or doubled slashes, absolute URLs, method-override headers, chunked or oversized bodies, and any model that is not installed locally or is a cloud model (`…-cloud`, `…:cloud`, or listed with a remote host). Requests name the model; the upstream is fixed. Two inference requests run at a time.
+- **The model server** (image `ollama-safe-server`, container `ollama-server`) is the only container with the GPU. It is only on `agent-ollama`, runs with `OLLAMA_NO_CLOUD=1` (Ollama's documented switch for cloud models and web search), keeps at most one model loaded, and publishes no ports. It keeps running between sessions so the model stays loaded.
+- **Downloads** run in a separate, short-lived container (`ollama-download`) with the same models volume. The launcher stops the model server and the proxy first, so only one Ollama writes to the volume, and removes the download container afterwards, also when the download fails or is interrupted. The model server itself is never connected to the internet.
+- **OpenCode's settings are locked.** They live in `/etc/opencode/opencode.json`, OpenCode's system configuration, which outranks user and project files. It points the `ollama` provider at the proxy and uses OpenCode's `policies` to deny every other provider, `/connect` integrations, web search, MCP servers and remote pairing. Updates and sharing are off. Editing files and running commands is allowed; a few destructive shell commands (`rm -r…`, `rm -f…`, `git reset --hard`, `git clean`, `git checkout --`, `git push`) ask first. These are conveniences: **the containers and networks are the security boundary**, not OpenCode's permissions.
+- **No credentials are stored.** The `ollama-safe-home` volume holds OpenCode's settings, logs and its session database (`~/.local/share/opencode/opencode.db`).
+
+**What this does not protect against:** a misbehaving model or a prompt injection in a project file can still damage the project itself (the agent may edit and delete files there), and code the agent runs has the agent's access. Model output and project contents are untrusted. See also [residual risks](#residual-risks).
 
 ## Commands at a glance
 
 ```bash
-ollama-safe server start              # start the model server (once per boot)
-ollama-safe server status             # is it running, and is the GPU used?
-ollama-safe server pull qwen3.6:35b   # download a model
-ollama-safe server list               # downloaded models
-ollama-safe server ps                 # loaded models, and how much is on the GPU
-ollama-safe server stop               # stop the model server
+opencode-safe --setup                     # once: build missing images, download gpt-oss:20b
+opencode-safe --setup --model qwen3:8b    # the same with the smaller model instead
 
 cd ~/Desktop/Projects/myapp
-ollama-safe                                  # interactive session
-ollama-safe exec "add tests for the parser"  # one task, then exit
+opencode-safe                             # interactive OpenCode session (offline)
+opencode-safe exec "add tests for the parser"  # one task, then exit
+opencode-safe --continue                  # any other arguments go to OpenCode
+
+opencode-safe --pull qwen3:14b            # download another model (temporarily online)
+opencode-safe --models                    # installed models, with IDs (digests)
+opencode-safe --remove qwen3:14b          # delete a model (asks; --yes to skip the question)
+opencode-safe --status                    # server, proxy, GPU detection, loaded models
+opencode-safe --stop                      # stop the proxy and the model server
+opencode-safe --safe-help                 # this list
 ```
+
+Management options are recognized only as the **first** argument; everything else, including `--help` and `--model`, is passed to OpenCode. An ordinary launch never downloads anything: if setup is missing it stops and tells you to run `opencode-safe --setup`. It starts the model server and proxy if they are not running.
+
+Inside OpenCode, `/models` lists every downloaded model with the completion capability and switches the current session to it. Ollama loads the new model on demand; nothing restarts. New sessions start with the default model (`gpt-oss:20b`, or `OPENCODE_SAFE_MODEL`) when it is installed, otherwise OpenCode picks an installed one. A session keeps the model you selected for it.
 
 ## Setup on Debian
 
-For Debian 12 (bookworm) and 13 (trixie) with an AMD GPU. Steps marked **(admin)** need `sudo` and change system settings; read them before running. At any point, `scripts/ollama-safe-check` shows what is still missing, without changing anything.
+For Debian 12 (bookworm) and 13 (trixie) with an AMD GPU; it also works without a GPU (slowly, on the CPU). Steps marked **(admin)** need `sudo` and change system settings; read them before running. At any point, `scripts/opencode-safe-check` shows what is still missing, without changing anything.
 
 ### 1. System packages (admin)
 
@@ -56,11 +81,11 @@ sudo apt install -y git curl ca-certificates uidmap dbus-user-session \
     slirp4netns iptables acl
 ```
 
-Rootless Docker needs `uidmap`, `dbus-user-session`, `slirp4netns` and `iptables`. The launcher's LAN filter uses `iptables` and `nsenter` (part of Debian's base system). `acl` is for the GPU permission rule in step 3.
+Rootless Docker needs `uidmap`, `dbus-user-session`, `slirp4netns` and `iptables`. The launcher's network filter uses `iptables` and `nsenter` (part of Debian's base system). `acl` is for the GPU permission rule in step 3.
 
 ### 2. Rootless Docker, version 26 or newer
 
-`ollama-safe` needs Docker Engine **26 or newer**, which Debian 12's own `docker.io` package is not. Install Docker CE from Docker's repository **(admin)**, following [Docker's Debian instructions](https://docs.docker.com/engine/install/debian/):
+`opencode-safe` needs Docker Engine **26 or newer**: older engines forward outside DNS lookups for containers on private networks. Debian 12's own `docker.io` package is too old. Install Docker CE from Docker's repository **(admin)**, following [Docker's Debian instructions](https://docs.docker.com/engine/install/debian/):
 
 ```bash
 sudo install -m 0755 -d /etc/apt/keyrings
@@ -85,7 +110,7 @@ systemctl --user enable --now docker
 docker context use rootless
 ```
 
-Keep it running when you are logged out, which step 9 needs **(admin)**:
+Keep it running when you are logged out **(admin)**:
 
 ```bash
 sudo loginctl enable-linger "$USER"
@@ -96,7 +121,7 @@ Check:
 ```bash
 docker version --format '{{.Server.Version}}'      # 26 or newer
 docker info --format '{{json .SecurityOptions}}'   # must include "name=rootless"
-ls "$XDG_RUNTIME_DIR/docker.pid"                   # must exist (used by the LAN filter)
+ls "$XDG_RUNTIME_DIR/docker.pid"                   # must exist (used by the network filter)
 ```
 
 ### 3. AMD GPU (admin)
@@ -115,7 +140,7 @@ ls -l /dev/kfd /dev/dri/renderD*
 sudo dmesg | grep -i amdgpu | head
 ```
 
-If `/dev/kfd` is missing or `dmesg` says the card is unsupported, install a newer kernel and firmware from backports:
+If `/dev/kfd` is missing or `dmesg` says the card is unsupported (the RX 9060 XT is a recent RDNA 4 card, `gfx1200`), install a newer kernel and firmware from backports:
 
 ```bash
 sudo apt install -t "$(. /etc/os-release && echo "$VERSION_CODENAME")-backports" linux-image-amd64 firmware-amd-graphics
@@ -142,26 +167,13 @@ cd ~/dev-sandbox-configs
 mkdir -p ~/Desktop/Projects     # the default projects folder (or set PROJECTS_ROOT)
 ```
 
-### 5. Build the images
-
-From the repository folder. The images and the default model need about 40 GB of disk.
-
-```bash
-# model server: Ollama with ROCm
-docker build -t ollama-safe-server -f docker/ollama-safe-agent/Dockerfile.server docker/ollama-safe-agent
-# agent: OpenCode with its locked settings
-docker build -t ollama-safe docker/ollama-safe-agent
-```
-
-- **No AMD GPU:** add `--build-arg OLLAMA_TAG=latest` to the server build.
-- **Repeatable builds:** once a combination works, pin it with `--build-arg OLLAMA_TAG=<version>-rocm` and `--build-arg OPENCODE_VERSION=<version>`.
-- **VM mode (optional):** `docker build --build-arg BASE=ollama-safe -t ollama-safe-vm docker/vm-tools`.
-
-### 6. Install the command
+### 5. Install the command
 
 ```bash
 mkdir -p ~/.local/bin
-install -m 700 launchers/agent-safe ~/.local/bin/ollama-safe
+install -m 700 launchers/agent-safe ~/.local/bin/opencode-safe
+# optional, for old scripts: the deprecated name
+# install -m 700 launchers/agent-safe ~/.local/bin/ollama-safe
 
 # once: make commands in ~/.local/bin work from any folder
 grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' ~/.bashrc \
@@ -169,37 +181,51 @@ grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' ~/.bashrc \
 source ~/.bashrc
 ```
 
-Then run `scripts/ollama-safe-check`. It should report no failures.
+### 6. Set up: build the images and download the default model
 
-### 7. Start the server and download the model
+From the repository folder (so `--setup` finds the Dockerfiles), or with `OPENCODE_SAFE_SRC=~/dev-sandbox-configs` set:
 
 ```bash
-ollama-safe server start               # look for "running on: AMD (ROCm)"
-ollama-safe server status              # the GPU lines should mention rocm
-ollama-safe server pull qwen3.6:35b    # about 23 GB
+cd ~/dev-sandbox-configs
+OPENCODE_SAFE_SRC="$PWD" opencode-safe --setup
 ```
 
-With less than 32 GB of RAM, use a model that fits entirely on the GPU instead: pull `devstral-small-2:24b` and start sessions with `OLLAMA_SAFE_MODEL=devstral-small-2:24b`. See [Choosing a model](#choosing-a-model).
+This builds the three images that are missing (`ollama-safe-server` with ROCm, or the CPU build when no GPU is found; `ollama-safe-proxy`; `ollama-safe`), creates the networks, starts the model server offline, and downloads `gpt-oss:20b` (about 14 GB) **once**. Running `--setup` again skips the download when the model is installed. It records the model ID and Ollama version in `~/.local/state/opencode-safe/models.log`. The images and the default model need about 35 GB of disk.
 
-### 8. First session
+Then run `scripts/opencode-safe-check`. It should report no failures.
+
+To build the images by hand instead:
+
+```bash
+docker build -t ollama-safe-server -f docker/ollama-safe-agent/Dockerfile.server docker/ollama-safe-agent
+docker build -t ollama-safe-proxy  -f docker/ollama-safe-agent/Dockerfile.proxy  docker/ollama-safe-agent
+docker build -t ollama-safe docker/ollama-safe-agent
+```
+
+- **No AMD GPU:** add `--build-arg OLLAMA_TAG=0.40.23` to the server build (the launcher's `--setup` does this automatically when `/dev/kfd` is missing).
+- **Pinned versions:** OpenCode `2.6.1` (`OPENCODE_VERSION`) and Ollama `0.40.23` (`OLLAMA_TAG`). The OpenCode configuration and the proxy allowlist were written against these releases. After changing either, check the [validation checklist](validation.md) again.
+- **VM mode (optional):** `docker build --build-arg BASE=ollama-safe -t ollama-safe-vm docker/vm-tools`.
+
+### 7. First session
 
 ```bash
 mkdir -p ~/Desktop/Projects/hello && cd ~/Desktop/Projects/hello && git init
-ollama-safe exec "create a small Python CLI that prints the date, with a test, and commit it"
+opencode-safe exec "create a small Python CLI that prints the date, with a test, and commit it"
 git log --oneline     # the agent's commit should be here
+opencode-safe --status   # PROCESSOR shows how much of the model is on the GPU
 ```
 
-Then work through the `ollama-safe` items of the [validation checklist](validation.md).
+Then work through the `opencode-safe` items of the [validation checklist](validation.md).
 
-### 9. Optional: start the server at boot
+### 8. Optional: start the model server at boot
 
-The containers stop when Docker stops, for example on reboot. To start the model server automatically, create a systemd user service:
+The containers stop when Docker stops, for example on reboot. `opencode-safe` starts them again on the next launch, which takes a few seconds plus the model load time. To keep the model server warm from boot, create a systemd user service:
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cat > ~/.config/systemd/user/ollama-safe.service <<'EOF'
+cat > ~/.config/systemd/user/opencode-safe.service <<'EOF'
 [Unit]
-Description=ollama-safe model server
+Description=opencode-safe model server and inference proxy
 After=docker.service
 Requires=docker.service
 
@@ -207,82 +233,113 @@ Requires=docker.service
 Type=oneshot
 RemainAfterExit=yes
 Environment=PATH=%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/.local/bin/ollama-safe server start
-ExecStop=%h/.local/bin/ollama-safe server stop
+ExecStart=%h/.local/bin/opencode-safe --models
+ExecStop=%h/.local/bin/opencode-safe --stop
 
 [Install]
 WantedBy=default.target
 EOF
 systemctl --user daemon-reload
-systemctl --user enable --now ollama-safe
+systemctl --user enable --now opencode-safe
 ```
 
-With lingering on (step 2), it starts at boot without anyone logging in.
+(`--models` starts the server and proxy if needed and lists the models.) If you had an `ollama-safe.service` from the old instructions, replace it with this one: `systemctl --user disable --now ollama-safe`.
 
 ## Working with OpenCode
 
-OpenCode works like Claude Code: it reads the project, edits files, runs commands and tests, and repeats until the task is done. In the sandbox it does this **without asking for permission**, so give it a task and review the result.
+OpenCode works like Claude Code: it reads the project, edits files, runs commands and tests, and repeats until the task is done. In the sandbox it does most of this **without asking**, so give it a task and review the result.
 
+- **Switching models:** type `/models` and choose. Only downloaded, local models with the completion capability are listed. Download more with `opencode-safe --pull` on the host.
+- **Sessions:** sessions are stored in the `ollama-safe-home` volume and survive restarts and image upgrades. Continue the last one with `opencode-safe --continue`, or pick one inside OpenCode. **The volume is shared by all projects**, so session history from one project is visible from another project's sessions; there is no per-project isolation of history.
 - **Commits:** ask it to commit, or add "commit when done" to the task. Commits use your Git name and email from the host.
 - **Commit guard:** files the launcher hid (such as `.env`) look empty inside the sandbox. A Git hook refuses any commit that includes them, so your real files are never overwritten with empty ones. The project's own `pre-commit` hook still runs afterwards. The guard catches mistakes; it cannot stop `git commit --no-verify`.
-- **No pushing:** the container has no Git credentials. Review the changes and push them yourself.
-- **More options:** run `opencode --help` inside a session.
+- **No internet:** `npm install`, `pip install`, `git clone`, `git push` and web lookups do not work inside the session. Install dependencies on the host (or with `claude-safe`/`chatgpt-safe`) before starting, and push yourself.
+- **Not root on your machine:** OpenCode runs as the container's root user, which rootless Docker maps to **your own unprivileged user** with every capability dropped and no privilege escalation. A non-root container user would map to a different host ID and could not edit your project files.
 
 ### Settings
 
-Set these in front of the command, for example `OLLAMA_SAFE_MODEL=devstral-small-2:24b ollama-safe`.
+Set these in front of the command, for example `OPENCODE_SAFE_MODEL=qwen3:8b opencode-safe`. The old `OLLAMA_SAFE_*` names still work.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `OLLAMA_SAFE_MODEL` | `qwen3.6:35b` | Model the agent uses |
-| `OLLAMA_SAFE_CONTEXT` | `32768` | Context window, set at `server start`. Agents need a large one; lower it if the model no longer fits on the GPU |
-| `OLLAMA_SAFE_SERVER_MEMORY` | `24g` | RAM limit of the model server, set at `server start`. Holds the part of the model that does not fit on the GPU |
-| `OLLAMA_SAFE_GIT_NAME`, `OLLAMA_SAFE_GIT_EMAIL` | your host Git identity, else `ollama-safe <ollama-safe@localhost>` | Author of the agent's commits |
+| `OPENCODE_SAFE_MODEL` | `gpt-oss:20b` | Default model for new sessions, and the model `--setup` downloads |
+| `OPENCODE_SAFE_CONTEXT` | `8192` | Context window in tokens (2048–262144). Applied when the model server starts; the proxy reports the same value to OpenCode. Run `opencode-safe --stop` to change it |
+| `OPENCODE_SAFE_SERVER_MEMORY` | `24g` | RAM limit of the model server. Holds the part of the model that does not fit on the GPU |
+| `OPENCODE_SAFE_GIT_NAME`, `OPENCODE_SAFE_GIT_EMAIL` | your host Git identity, else `opencode-safe <opencode-safe@localhost>` | Author of the agent's commits |
+| `OPENCODE_SAFE_SRC` | the checkout the launcher runs from | Where `--setup` finds the Dockerfiles |
 
-The settings shared with the other agents work the same way: `AGENT_SAFE_SHOW`, `AGENT_SAFE_PORTS`, `AGENT_SAFE_VM` and `AGENT_SAFE_KVM`. See the [README](../README.md#what-the-agent-can-still-reach) and [VM mode](vm.md).
+The shared settings `AGENT_SAFE_SHOW`, `AGENT_SAFE_VM` and `AGENT_SAFE_KVM` work as for the other agents ([README](../README.md), [VM mode](vm.md)). `AGENT_SAFE_PORTS` is refused: `opencode-safe` publishes no ports.
 
-## Choosing a model
+## Models and performance
 
-The default, `qwen3.6:35b` (Qwen3.6-35B-A3B), was chosen in November 2026 from the Hugging Face model cards as the strongest coding model that still runs at a usable speed on a 16 GB GPU:
+| Model | Download | Context (model max) | Why |
+| --- | --- | --- | --- |
+| **`gpt-oss:20b`** (default) | 14 GB | 128K | OpenAI's open-weight reasoning model with tool calling; the starting point to evaluate for coding agents on a 16 GB GPU |
+| `qwen3:8b` | 5.2 GB | 40K | Smaller fallback: fits on the GPU with room for a longer context; try it when VRAM is tight or tool calls are unreliable |
+| `qwen3:14b` | 9.3 GB | 40K | Between the two |
 
-| Model | Type | SWE-bench (vendor-reported) | Download | On a 16 GB GPU |
-| --- | --- | --- | --- | --- |
-| **`qwen3.6:35b`** (default) | MoE: 35B total, 3B active | 73.4 Verified | 23 GB | About 7 GB runs on the CPU, but it stays fast because only 3B parameters are active per token. Needs about 8 GB of free RAM |
-| `devstral-small-2:24b` | dense | 68.0 Verified | 15 GB | Fits entirely on the GPU with a shorter context (try `OLLAMA_SAFE_CONTEXT=16384`). The choice with less than 32 GB of RAM |
-| `qwen3.6:27b` | dense | 77.2 Verified | 18–19 GB | Does not fit on the GPU; the part on the CPU makes it slow |
-| `qwen3.8:27b` | dense | 61.7 *Pro* (a harder test) | 18 GB | Same problem as above |
+Sizes and capabilities are from the [Ollama library](https://ollama.com/library) (checked December 2026); `--setup` downloads only one model. **Full GPU offload of `gpt-oss:20b` is not promised:** its 14 GB of weights plus the KV cache, runtime buffers and whatever your desktop already uses can exceed 16 GB of VRAM, in which case Ollama runs part of the model on the CPU and it gets slower. Check with `opencode-safe --status` (the `PROCESSOR` column, for example `100% GPU` or `23%/77% CPU/GPU`).
 
-The scores come from the vendors with different test setups, so compare them roughly. To choose for your own work, give two models the same task, and check `ollama-safe server ps` to see how much of each runs on the GPU. Local models are still weaker than the cloud models on large changes; they suit routine work and the times the cloud services are down.
+**Context length.** The default of 8192 tokens keeps VRAM use low. It is short for a coding agent: OpenCode's instructions and tool definitions take a sizeable part of it, and analysing a repository needs much more (Ollama recommends 64K or more for OpenCode). Raise it once you have measured what fits, for example:
 
-## Updating
+```bash
+echo 'export OPENCODE_SAFE_CONTEXT=32768' >> ~/.bashrc && source ~/.bashrc
+opencode-safe --stop
+opencode-safe --models      # starts the server with the new context
+opencode-safe exec "summarize this repository"
+opencode-safe --status      # is the model still on the GPU?
+```
 
-- **OpenCode or Ollama:** rebuild the image (step 5). For the server, then run `ollama-safe server stop` and `ollama-safe server start`. New agent sessions use the new agent image automatically.
-- **The launcher:** after `git pull`, repeat the `install` line from step 6.
-- **Your data is kept:** downloaded models (`ollama-safe-models`) and OpenCode's settings (`ollama-safe-home`) are in Docker volumes that rebuilds do not touch. Do not prune Docker volumes.
+Keep the setting in your shell profile: a running server keeps its context, and a launch with a different value only warns and uses the running one.
+
+The server sets `OLLAMA_CONTEXT_LENGTH`, uses flash attention and an 8-bit KV cache, and the proxy rewrites the context length that `/api/show` reports, so OpenCode compacts the conversation before Ollama would silently truncate it. Record your measurements (model, context, `PROCESSOR`, tokens per second) in the validation checklist; nothing here has been benchmarked yet.
+
+**Errors you may see:** a model that is not installed (`not installed locally; install it on the host with: opencode-safe --pull …`), a cloud model (`is not a local model`), insufficient memory (Ollama's `model requires more system memory`: lower the context, raise `OPENCODE_SAFE_SERVER_MEMORY` or use `qwen3:8b`), and CPU fallback (the launcher says "running on the CPU" at start, and `--status` shows `100% CPU`). A cloud model is never substituted.
+
+## Upgrading
+
+- **Your data is kept.** Models (`ollama-safe-models`) and OpenCode's settings and sessions (`ollama-safe-home`) are Docker volumes that rebuilds and upgrades do not touch. The launcher never deletes volumes; do not prune Docker volumes.
+- **Launcher:** after `git pull`, run `install -m 700 launchers/agent-safe ~/.local/bin/opencode-safe` again (and for `ollama-safe` if you keep the old name).
+- **Images:** `OPENCODE_SAFE_SRC="$PWD" opencode-safe --setup --rebuild` rebuilds all three images and restarts the model server on the next launch. New agent sessions use the new agent image automatically.
+- **Rollback:** check out the previous commit, reinstall the launcher, and run `--setup --rebuild` again. Images are rebuilt from the pinned versions in the Dockerfiles; volumes stay as they are. OpenCode's session database may have been migrated by a newer version; back up the volume before upgrading if you need to roll back:
+
+  ```bash
+  docker run --rm --network none -v ollama-safe-home:/data:ro -v "$PWD":/backup debian:bookworm-slim \
+    tar -C /data -czf /backup/ollama-safe-home.tgz .
+  ```
+
+### Upgrading from ollama-safe
+
+- **Same data:** `opencode-safe` uses the same `ollama-safe-home` and `ollama-safe-models` volumes, the same image names and the same VM volumes (`ollama-safe-vm-…`). Nothing is migrated or deleted.
+- **Stop the old server once:** a model server started by the old launcher has no cloud lock and is refused. Run `opencode-safe --stop` (or `docker stop ollama-server`).
+- **Build the proxy image:** run `opencode-safe --setup` (it builds only what is missing). Rebuild the agent and server images too, to get the pinned OpenCode 2.6.1 and Ollama 0.40.23: `--setup --rebuild`.
+- **No internet in the agent any more:** the old `ollama-safe` agent had LAN-filtered internet access. `opencode-safe` has none.
+- **Commands:** `ollama-safe server start|stop|status|ps|list|pull` still work and map to the new options; `server run` is gone.
+- **Default model:** now `gpt-oss:20b` (was `qwen3.6:35b`). Existing models stay installed and appear in `/models`; set `OPENCODE_SAFE_MODEL=qwen3.6:35b` to keep the old default. Default context is now 8192 (was 32768).
 
 ## If something fails
 
-Run `scripts/ollama-safe-check` first. Common problems:
+Run `scripts/opencode-safe-check` first. Common problems:
 
 | Message or symptom | Cause and fix |
 | --- | --- |
 | `A rootless Docker engine is required` | `docker` talks to the root daemon. Run `docker context use rootless` |
 | `needs Docker Engine 26 or newer` | Debian's `docker.io` is installed. Use Docker's repository (step 2) |
 | `Cannot read the rootless dockerd PID` | Rootless Docker is not running. Check `systemctl --user status docker` |
-| `The local model server is not running` | Run `ollama-safe server start` |
-| `server status` shows no ROCm device, or "no compatible GPUs" | Firmware, kernel or GPU permissions (step 3), or the card is not yet supported by Ollama's ROCm build |
-| The model is slow and the GPU memory is full | Lower `OLLAMA_SAFE_CONTEXT`, or use a smaller model |
-| The agent can't use a model | Download it first with `ollama-safe server pull`; the server is offline otherwise |
-| `npm install -g @opencode/cli` fails during the build | The package name or version changed. Check OpenCode's install docs and update `docker/ollama-safe-agent/Dockerfile` |
+| `Missing image(s)` or `No local models are installed` | Run `opencode-safe --setup` |
+| `started by an older launcher` | Run `opencode-safe --stop`, then start again |
+| `--status` shows no ROCm device, or "no compatible GPUs" | Firmware, kernel or GPU permissions (step 3), or the card is not yet supported by Ollama's ROCm build |
+| The model is slow and `PROCESSOR` shows CPU | Lower `OPENCODE_SAFE_CONTEXT`, or use `qwen3:8b` |
+| `/models` is empty or lacks a model | Download it with `opencode-safe --pull`; embedding-only and cloud models are not listed |
+| OpenCode reports `… is not allowed` from the proxy | OpenCode used an endpoint outside the allowlist (for example after an upgrade). See `docker logs ollama-proxy`; extend the allowlist only after reviewing why |
+| Download fails | Check the name on [ollama.com/library](https://ollama.com/library), your connection and free disk space. The model server stays offline either way |
 
 More in [troubleshooting](troubleshooting.md).
 
-## Upgrading from an older version
+## Residual risks
 
-- **Image renamed:** the agent image is now `ollama-safe` (it was `ollama-safe-agent`, and `ollama-safe-agent-vm` for VM mode). Rebuild it, or rename the existing one with `docker tag ollama-safe-agent ollama-safe`.
-- **Allowlist proxy removed:** if you ran it, remove it with `docker stop agent-proxy` and `docker image rm agent-safe-proxy`. `~/.config/agent-safe/proxy-allowlist` is no longer used.
-- **`scripts/ollama-safe` replaced:** its commands are now `ollama-safe server ...`, and the container is `ollama-server`. Stop an old one with `docker stop ollama-safe`. Downloaded models stay in the `ollama-safe-models` volume.
-
-## Not tested on real hardware yet
-
-The image builds, GPU detection and access under rootless Docker, OpenCode's connection to Ollama, and the two-network setup have only been checked with a simulated Docker command (`scripts/test-launchers-with-mock-docker.py`). Use the [validation checklist](validation.md) on your machine.
+- **Not validated on real hardware yet.** Image builds, OpenCode 2.6.1 against the proxy, `/models` switching, session resume, GPU use under rootless Docker and the network isolation have only been checked with simulated Docker (`scripts/test-launchers-with-mock-docker.py`) and a fake Ollama (`scripts/test-inference-proxy.py`). Use the [validation checklist](validation.md).
+- **Agents share the private network.** Several `opencode-safe` sessions are on the same `agent-opencode` network and can reach each other's open ports.
+- **Plugins and skills from the project** are not blocked by OpenCode policy (a blanket plugin deny could also disable OpenCode's built-in Ollama discovery). Without network access they cannot be downloaded, but a plugin committed into the project would run inside the sandbox.
+- **Proxy and Ollama bugs:** the proxy limits what reaches Ollama, but a vulnerability in Ollama's handling of the allowed requests, or in the GPU driver, remains reachable.
+- **Shared history:** all projects share one session database (see [Working with OpenCode](#working-with-opencode)).

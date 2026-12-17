@@ -1,4 +1,4 @@
-name: Lint Dockerfiles
+name: Lint and test
 
 on:
   push:
@@ -29,3 +29,21 @@ jobs:
             hadolint --ignore DL3007 --ignore DL3008 --ignore DL3016 --ignore DL4006 "$dockerfile" || status=1
           done
           exit "$status"
+
+  launcher-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Shell syntax and ShellCheck
+        run: |
+          bash -n launchers/agent-safe scripts/opencode-safe-check
+          shellcheck launchers/agent-safe scripts/opencode-safe-check docker/ollama-safe-agent/opencode-local docker/ollama-safe-agent/hooks/pre-commit
+
+      - name: Launcher checks (simulated Docker)
+        run: python3 scripts/test-launchers-with-mock-docker.py
+
+      - name: Inference proxy checks (fake Ollama)
+        run: python3 scripts/test-inference-proxy.py

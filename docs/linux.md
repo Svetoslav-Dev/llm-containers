@@ -33,7 +33,7 @@ docker tag chatgpt-safe-dev  codex-safe
 docker tag ollama-safe-agent ollama-safe
 ```
 
-For optional VM mode (QEMU for OS testing), also build the `-vm` layers described in the [VM mode guide](vm.md). For the local GPU agent, build `ollama-safe-server` and `ollama-safe` as described in the [ollama-safe guide](ollama.md).
+For optional VM mode (QEMU for OS testing), also build the `-vm` layers described in the [VM mode guide](vm.md). For the local GPU agent, `opencode-safe --setup` builds `ollama-safe-server`, `ollama-safe-proxy` and `ollama-safe`, as described in the [opencode-safe guide](ollama.md).
 
 These tags are examples; use the exact tag required by each launcher. Review base images and build steps, and keep credentials out of build contexts.
 
@@ -46,7 +46,7 @@ mkdir -p "$HOME/.local/bin"
 install -m 700 launchers/agent-safe "$HOME/.local/bin/chatgpt-safe"
 ```
 
-This overwrites an existing launcher with the same name, so preserve it first if needed. All launchers are the one script `launchers/agent-safe`, installed under different names; the installed name selects the image and home volume. Use exactly the names `chatgpt-safe`, `claude-safe` and `ollama-safe`. To start them from any folder, see the next section. Start the launcher from a project subdirectory permitted by its actual rules. Check its supported login and status commands before using them.
+This overwrites an existing launcher with the same name, so preserve it first if needed. All launchers are the one script `launchers/agent-safe`, installed under different names; the installed name selects the image and home volume. Use exactly the names `chatgpt-safe`, `claude-safe` and `opencode-safe` (`ollama-safe` is accepted as a deprecated name for `opencode-safe`). To start them from any folder, see the next section. Start the launcher from a project subdirectory permitted by its actual rules. Check its supported login and status commands before using them.
 
 ## Run the commands from anywhere
 
@@ -56,7 +56,9 @@ Install each launcher you use into `~/.local/bin`:
 mkdir -p ~/.local/bin
 install -m 700 launchers/agent-safe ~/.local/bin/claude-safe
 install -m 700 launchers/agent-safe ~/.local/bin/chatgpt-safe
-install -m 700 launchers/agent-safe ~/.local/bin/ollama-safe
+install -m 700 launchers/agent-safe ~/.local/bin/opencode-safe
+# optional: the deprecated name, for old scripts
+# install -m 700 launchers/agent-safe ~/.local/bin/ollama-safe
 ```
 
 Add `~/.local/bin` to your `PATH` in `~/.bashrc`, once. The `grep` keeps the line from being added twice if you run this again:
@@ -75,7 +77,7 @@ source ~/.bashrc
 Check that all three are found:
 
 ```bash
-type -a claude-safe chatgpt-safe ollama-safe
+type -a claude-safe chatgpt-safe opencode-safe
 ```
 
 Aliases are not needed. After updating the repository (`git pull`), run the `install` commands again so the installed copies match.

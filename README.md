@@ -14,9 +14,9 @@ Targets Debian, Ubuntu and Linux Mint, plus Windows 11 through WSL2. The reposit
 | --- | --- | --- | --- | --- |
 | `claude-safe` | Claude Code | `claude-safe` | PHP 8.3, Composer, Node.js 22 | `claude-safe-php-home` |
 | `chatgpt-safe` | OpenAI Codex CLI (ChatGPT sign-in) | `codex-safe` | Node.js 22, Git, ripgrep | `chatgpt-safe-shared-home` |
-| `ollama-safe` | [OpenCode](https://opencode.ai) on local models via Ollama | `ollama-safe` | Node.js, Python, Git | `ollama-safe-home` (no account) |
+| `opencode-safe` | [OpenCode](https://opencode.ai) on local models via Ollama, offline | `ollama-safe` | Node.js, Python, Git | `ollama-safe-home` (no account) |
 
-All three commands are one script, `launchers/agent-safe`, installed under each name; the name it is started as selects the image and login volume. Its sections are labelled `[ALL AGENTS]`, `[PER AGENT]`, `[ollama-safe ONLY]` or `[chatgpt-safe ONLY]`, so you can see which code applies to which agent. `ollama-safe` is the fallback for when the cloud services are down: it runs open models on your GPU, so your prompts and code are not sent to an AI vendor.
+All three commands are one script, `launchers/agent-safe`, installed under each name; the name it is started as selects the image and login volume. Its sections are labelled `[ALL AGENTS]`, `[PER AGENT]`, `[opencode-safe ONLY]` or `[chatgpt-safe ONLY]`, so you can see which code applies to which agent. `opencode-safe` is the fallback for when the cloud services are down: it runs open models on your GPU, offline, so your prompts and code are not sent to an AI vendor. `ollama-safe` still works as a deprecated name for it, with the same models and sessions.
 
 ## Quick start (Claude or ChatGPT)
 
@@ -40,7 +40,7 @@ chatgpt-safe login               # ChatGPT: device-code sign-in, once
 chatgpt-safe
 ```
 
-Run the launchers from a folder **inside** `~/Desktop/Projects` (or set `PROJECTS_ROOT`). They refuse to start anywhere else. After updating this repository, run the `install` lines again: the installed commands are copies. For the local GPU agent, follow the [ollama-safe guide](docs/ollama.md).
+Run the launchers from a folder **inside** `~/Desktop/Projects` (or set `PROJECTS_ROOT`). They refuse to start anywhere else. After updating this repository, run the `install` lines again: the installed commands are copies. For the local GPU agent, follow the [opencode-safe guide](docs/ollama.md).
 
 ## How the agents are isolated from your machine
 
@@ -65,7 +65,7 @@ Every launch puts four layers between the agent and your machine:
 │             └─ rootless dockerd  (user namespace: container root = your user, no host root)  │
 │                   │                                                 │                        │
 │   ┌───────────────┴─────────────────────────────────────────────────┼─────────────────────┐  │
-│   │ container: claude-safe / chatgpt-safe / ollama-safe             │                     │  │
+│   │ container: claude-safe / chatgpt-safe                           │                     │  │
 │   │                                                                 v                     │  │
 │   │   /workspace/project-a <── project-a (read/write, secrets shown as empty files)                │  │
 │   │   /home/...   <── named volume: login + settings for this launcher only               │  │
@@ -87,7 +87,7 @@ Every launch puts four layers between the agent and your machine:
                                internet: Anthropic / OpenAI APIs, package registries, Git hosts
 ```
 
-`ollama-safe` works the same way. It also joins a private network to reach its local model server, described in [ollama-safe](#ollama-safe-local-agent-on-your-gpu) below.
+`opencode-safe` is stricter: it has no internet at all, and its only network leads to an inference proxy in front of the local model server, described in [opencode-safe](#opencode-safe-offline-local-agent-on-your-gpu) below.
 
 ### What happens when you run a launcher
 
@@ -104,7 +104,7 @@ Every launch puts four layers between the agent and your machine:
    installed name selects the image and home volume ── unknown name ───> refuse
      claude-safe    -> claude-safe   + claude-safe-php-home
      chatgpt-safe   -> codex-safe    + chatgpt-safe-shared-home
-     ollama-safe    -> ollama-safe   + ollama-safe-home   (needs `ollama-safe server start`)
+     opencode-safe  -> ollama-safe   + ollama-safe-home   (offline; needs `opencode-safe --setup` once)
                      │
                      v
    apply LAN filter in rootless Docker's namespace ── fails or IPv6 on ─> refuse
@@ -125,7 +125,7 @@ Every launch puts four layers between the agent and your machine:
 ```text
    claude-safe ───> claude-safe-php-home       (Claude login, PHP image)
    chatgpt-safe ──> chatgpt-safe-shared-home   (ChatGPT/Codex login)
-   ollama-safe ───> ollama-safe-home           (settings only; no account)
+   opencode-safe ─> ollama-safe-home           (settings and sessions; no account)
 
    Volumes are never shared between launchers. Each one is shared across projects
    used with that launcher, so code in any of those projects can read that login.
@@ -149,11 +149,11 @@ Every launch puts four layers between the agent and your machine:
 
 - **The project itself:** the agent can read and change everything in the mounted project except the hidden files. Hiding is pattern-based: `.env*` (except examples such as `.env.example`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.kdbx`, SSH private keys, `auth.json`, `credentials.json`, `.netrc`, `.pgpass` and Terraform state and variables. `node_modules`, `vendor`, `.git` and `target` are not scanned. Secrets in other files, in Git history or in files the agent creates are not hidden, so keep production secrets out of development projects.
 - **Code it runs:** dependency install scripts, build tools and tests run inside the sandbox with the agent's access.
-- **Uploads:** agents with internet access can send project contents out, including `ollama-safe` (whose model runs locally, but which can still reach the internet).
+- **Uploads:** agents with internet access (`claude-safe`, `chatgpt-safe`) can send project contents out. `opencode-safe` has no internet; it can only reach the inference proxy.
 - **IPv6:** the LAN filter covers IPv4, so the agent network refuses to start if IPv6 is enabled on it.
 - **Container escapes:** a kernel or container-runtime vulnerability could still allow an escape. Rootless mode limits that to your user account.
 - **KVM in VM mode:** `AGENT_SAFE_KVM=1` gives the agent the host kernel's KVM interface, which is extra kernel attack surface. Use it only when you need fast VMs.
-- **GPU drivers:** the `ollama-safe` model server talks directly to the GPU driver in your kernel. It runs no project code, but a compromised Ollama could attack the driver.
+- **GPU drivers:** the `opencode-safe` model server talks directly to the GPU driver in your kernel. It runs no project code, but a compromised Ollama could attack the driver.
 
 ## VM mode: testing operating systems
 
@@ -176,25 +176,26 @@ Set `AGENT_SAFE_VM=1` to give the agent QEMU inside its container, a large persi
 
 See the [VM mode guide](docs/vm.md) for building the VM images, disk space, KVM under rootless Docker, and working with disk images without `mount`.
 
-## ollama-safe: local agent on your GPU
+## opencode-safe: offline local agent on your GPU
 
-When Anthropic or OpenAI is unavailable, `ollama-safe` gives you an autonomous coding agent backed by open models running on your own GPU, for example a 16 GB AMD card through ROCm. It needs no account. The agent is [OpenCode](https://opencode.ai), an open-source agent similar to Claude Code, locked to a policy the project cannot change. The default model is `qwen3.6:35b`.
+When Anthropic or OpenAI is unavailable, `opencode-safe` gives you an autonomous coding agent backed by open models running on your own GPU, for example a 16 GB AMD card through ROCm. It needs no account. The agent is [OpenCode](https://opencode.ai), an open-source agent similar to Claude Code, locked to a policy the project cannot change. The default model is `gpt-oss:20b`; `/models` inside OpenCode switches to any other model you have downloaded.
 
-**Your prompts and code go to a model on your own GPU, not to an AI vendor.** The agent otherwise has the same internet access and LAN filter as the other two agents. The model server is the only container with the GPU, it is reachable only by `ollama-safe` agents, and it goes online only while you run `ollama-safe server pull`.
+**Nothing leaves your machine at runtime.** The agent and the model server have no internet, LAN or host access. The agent reaches only an inference proxy that forwards a short allowlist of Ollama endpoints for locally installed models. Downloads happen only when you run `opencode-safe --setup` or `--pull`, in a separate short-lived container the agent never joins.
 
 ```text
- ollama-safe server start                      cd ~/Desktop/Projects/myapp && ollama-safe
-          │                                                    │
-          v                                                    v
- ┌ ollama-server ─────────────┐  agent-ollama (internal) ┌ ollama-safe agent ───────────┐
- │ Ollama + ROCm, GPU devices │<─────────────────────────│ OpenCode, project only    │
- │ models volume              │                          │ no GPU, no login             │
- └────────────┬───────────────┘                          └──────────────┬───────────────┘
-              v only during `server pull`                               v agent-safe (LAN filter)
-        registry yes  LAN no                                    internet yes   your LAN no
+ opencode-safe --setup / --pull MODEL            cd ~/Desktop/Projects/myapp && opencode-safe
+          │ (host, explicit)                                    │
+          v                                                     v
+ ┌ ollama-download ─┐   ┌ ollama-server ───────┐       ┌ ollama-proxy ────┐       ┌ agent ─────────────┐
+ │ short-lived      │   │ Ollama + ROCm, GPU   │ agent-│ allowlist, local │ agent-│ OpenCode           │
+ │ same models vol. │   │ models volume        │<──────│ models only      │<──────│ project + sessions │
+ │ server stopped   │   │ no ports, no cloud   │ ollama│ no ports         │opencode no GPU, no login │
+ └───────┬──────────┘   └──────────────────────┘       └──────────────────┘       └────────────────────┘
+         v agent-safe (LAN filter)                both networks private: no internet, LAN, host or Tailscale
+   registry yes, LAN no
 ```
 
-The [ollama-safe guide](docs/ollama.md) covers step-by-step setup on Debian, model choice and settings. `scripts/ollama-safe-check` shows what is still missing.
+The [opencode-safe guide](docs/ollama.md) covers setup on Debian, models, settings, upgrades and troubleshooting. `scripts/opencode-safe-check` shows what is still missing.
 
 ## Documentation
 
@@ -204,14 +205,14 @@ The [ollama-safe guide](docs/ollama.md) covers step-by-step setup on Debian, mod
 | [Windows 11 (WSL2)](docs/windows.md) | Running the Linux launchers inside WSL2 |
 | [Authentication](docs/authentication.md) | How logins persist in Docker volumes, and the sharing trade-off |
 | [VM mode](docs/vm.md) | QEMU, `vmctl`, disk space, KVM |
-| [ollama-safe](docs/ollama.md) | Local agent: Debian setup, model server, model choice |
+| [opencode-safe](docs/ollama.md) | Offline local agent: Debian setup, models, proxy, upgrades |
 | [Validation](docs/validation.md) | Checklist for testing on a real host |
 | [Troubleshooting](docs/troubleshooting.md) | Known errors and safe diagnostics |
 
 ## Contributing and keeping your copy clean
 
 - **Never commit secrets:** no Docker volumes, `.env` files, Claude/ChatGPT authentication files, SSH keys, private project data or session logs. `.gitignore` covers the common ones; check `git diff --cached` before every commit.
-- **Keep the protections:** changes must keep the protections described in [How the agents are isolated](#how-the-agents-are-isolated-from-your-machine). Run `python3 scripts/test-launchers-with-mock-docker.py` before sending them.
+- **Keep the protections:** changes must keep the protections described in [How the agents are isolated](#how-the-agents-are-isolated-from-your-machine). Run `python3 scripts/test-launchers-with-mock-docker.py` and `python3 scripts/test-inference-proxy.py` before sending them.
 - **Dockerfile lint:** GitHub Actions checks every Dockerfile with hadolint on each push and pull request (`.github/workflows/lint.yml`).
 - **Mind your commit email:** Git records your address in every commit. Use your GitHub `noreply` address if you don't want it published.
 
